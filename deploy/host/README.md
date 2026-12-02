@@ -47,6 +47,15 @@ ssh -L 4410:127.0.0.1:4410 -L 6080:127.0.0.1:6080 <you>@<server>
 - **http://127.0.0.1:4410** is Loft: add accounts and their proxies (Edit → Proxy → Test). Asking Claude to add a proxy tells you to do exactly this.
 - **http://127.0.0.1:6080/vnc.html** is the server's screen (VNC password from `.env`). Ask Claude to start the profile, then sign in to Reddit in the window that appears. Google/Apple sign-in is blocked: Loft only opens Reddit.
 
+## Option B: Run Camoufox on the user's machine (`pigeon bridge`)
+If you prefer Camoufox browsers to run locally on a user's machine (using their display/RAM) while keeping the hosted MCP endpoint:
+1. Run Loft locally on the user's machine (`pigeon app --no-window` or the desktop app on `:4410`).
+2. Connect the user's machine outbound to the hosted server with your bearer token:
+   ```bash
+   PIGEON_MCP_TOKEN=<your token> pigeon bridge https://mcp.example.com --unique-ip
+   ```
+   While connected over `/ws/node`, the hosted MCP routes browser automation through that local node, enforcing unique residential proxies/exit IPs per active Camoufox instance (`{pid}` in sticky gateway usernames creates a distinct sticky IP per profile). Set `PIGEON_MCP_RELAY=only` on the server to disallow fallback to server browsers when no user node is connected.
+
 ## Running it
 - **Update:** `git pull && docker compose -f deploy/host/docker-compose.yml --env-file deploy/host/.env up -d --build`
 - **Rotate the token:** change `PIGEON_MCP_TOKEN` in `.env`, run `up -d` again, then `Set Remote Token` / `claude mcp add` with the new one.
@@ -55,7 +64,7 @@ ssh -L 4410:127.0.0.1:4410 -L 6080:127.0.0.1:6080 <you>@<server>
 
 ## Safety notes
 - The token is the key to your accounts: long, random, only in `.env` and your clients. It's checked in constant time and never logged; a wrong one gets a bare 401. Requests must use the configured domain as their Host.
-- Only `/mcp` and `/health` are reachable publicly (Caddy serves nothing else). `/health` answers `{"ok": true}` and nothing more.
+- Only `/mcp`, `/health`, `/node`, and `/ws/node` are reachable publicly (Caddy serves nothing else). `/health` answers `{"ok": true}` and nothing more; `/node` and `/ws/node` require the same constant-time Bearer token and allowed Host.
 - Limits still apply: each account's daily cap and active hours, the team's shared DM/comment/post pool, and the browser allowance.
 
 ## What was tested, and what wasn't

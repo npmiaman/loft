@@ -255,6 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--insecure", action="store_true", help="--http: allow a non-loopback address (only if something else already terminates TLS)")
     mc.add_argument("--allow-direct-ip", action="store_true", help="--http: let profiles run without a proxy (a server's own IP is a datacenter IP: Reddit distrusts it)")
     sub.add_parser("mcp-token", help="print a new random token for `pigeon mcp --http`")
+    br = sub.add_parser("bridge", help="connect this machine's local Loft + Camoufox browsers to a hosted MCP server (Option B)")
+    br.add_argument("url", nargs="?", default=os.environ.get("PIGEON_REMOTE_URL") or "", help="hosted MCP URL, e.g. https://mcp.trypigeon.in")
+    br.add_argument("--app-url", default="http://127.0.0.1:4410/v1", help="local Loft /v1 URL (default http://127.0.0.1:4410/v1)")
+    br.add_argument("--name", default=None, help="optional name for this browser node (defaults to hostname)")
+    br.add_argument("--unique-ip", action="store_true", help="refuse to start a local browser if another active one shares its proxy or exit IP")
     sub.add_parser("host-init", help="first-boot setup of a Loft that runs on a server: owner account, team, Pigeon extension (deploy/host)")
     sub.add_parser("fetch-browser", help="download the Camoufox browser (~1.3 GB)")
     from .agent.cli import register as register_pigeon
@@ -316,6 +321,18 @@ def main(argv=None) -> None:
     if args.cmd == "mcp-token":
         from .mcp_http import new_token
         print(new_token())
+        return
+    if args.cmd == "bridge":
+        from .mcp_http import load_token
+        from .relay import serve_bridge
+        if not args.url:
+            raise SystemExit("Pass the hosted MCP URL, e.g. `pigeon bridge https://mcp.trypigeon.in` (or set PIGEON_REMOTE_URL).")
+        if not os.environ.get("PIGEON_MCP_TOKEN") and not os.environ.get("PIGEON_MCP_TOKEN_FILE") and sys.stdin.isatty():
+            os.environ["PIGEON_MCP_TOKEN"] = getpass.getpass("Pigeon MCP token: ").strip()
+        if args.unique_ip:
+            os.environ["PIGEON_UNIQUE_IP"] = "1"
+        tok = load_token()
+        serve_bridge(args.url, tok, app_base=args.app_url, node_name=args.name)
         return
     if args.cmd == "mcp":
         try:

@@ -33,14 +33,14 @@ fi
 start env -u PIGEON_OWNER_PASSWORD pigeon server --host 127.0.0.1 --port "$SERVER_PORT" --data "${PIGEON_DATA_DIR:-/data}/server"
 until curl -fsS "http://127.0.0.1:$SERVER_PORT/health" >/dev/null 2>&1; do sleep 0.5; done
 
-start env -u PIGEON_OWNER_PASSWORD pigeon app --no-window --port "$APP_PORT"
+start env -u PIGEON_OWNER_PASSWORD PIGEON_UNIQUE_IP="${PIGEON_UNIQUE_IP:-1}" pigeon app --no-window --port "$APP_PORT"
 pigeon host-init || { log "setup needs your attention (see above)"; stop_all; exit 1; }
 unset PIGEON_OWNER_PASSWORD
 
 args=(--http --host 127.0.0.1 --port "$MCP_PORT" --public-host "$PIGEON_MCP_DOMAIN")
 [ "${PIGEON_MCP_NO_SEND:-0}" = "1" ] && args+=(--no-send)
 [ "${PIGEON_MCP_ALLOW_DIRECT_IP:-0}" = "1" ] && args+=(--allow-direct-ip)
-start env PIGEON_MCP_TOKEN="$TOKEN" pigeon mcp "${args[@]}"
+start env PIGEON_MCP_TOKEN="$TOKEN" PIGEON_MCP_RELAY="${PIGEON_MCP_RELAY:-auto}" PIGEON_UNIQUE_IP="${PIGEON_UNIQUE_IP:-1}" pigeon mcp "${args[@]}"
 log "up: https://$PIGEON_MCP_DOMAIN/mcp"
 
 # Watch them (a poll rather than `wait -n`, so it runs the same on any bash): if one dies, take the rest down and let Docker restart us.

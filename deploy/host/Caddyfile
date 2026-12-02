@@ -1,6 +1,6 @@
-# TLS for the MCP, and ONLY the MCP: Loft (4410), the team server (4400) and the screen (6080) stay on loopback and are reached over SSH.
+# TLS for the MCP and optional outbound browser-node WebSocket: Loft UI (4410), the team server (4400) and the screen (6080) stay on loopback.
 {$PIGEON_MCP_DOMAIN} {
-	@mcp path /mcp /mcp/* /health
+	@mcp path /mcp /mcp/* /health /ws/node /node
 	handle @mcp {
 		request_body {
 			max_size 1MB

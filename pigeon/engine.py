@@ -122,6 +122,15 @@ def expand_proxy_placeholders(proxy: Optional[dict], pid: int) -> Optional[dict]
     return proxy
 
 
+def proxy_session_key(proxy: Optional[dict], pid: Optional[int] = None) -> str:
+    """Stable 8-char hash of a profile's expanded (server, username) session, or '' when unproxied."""
+    if not proxy:
+        return ""
+    import hashlib
+    exp = expand_proxy_placeholders(dict(proxy), pid) if pid is not None else dict(proxy)
+    return hashlib.sha256(f"{exp.get('server', '')}|{exp.get('username', '')}".encode()).hexdigest()[:8]
+
+
 def check_proxy(proxy: dict, timeout: float = 15, samples: int = 3) -> dict:
     """Exit IP as *sites* see it, plus latency. Uses dual-stack endpoints: a proxy that reaches dual-stack
     sites over IPv6 must report its IPv6 exit, or WebRTC (set from this IP) won't match the page IP."""
@@ -516,6 +525,7 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
         err: Optional[BaseException] = None
         with Camoufox(**opts) as context:
             context.pigeon_info = info  # type: ignore[attr-defined]
+            context.pigeon_exit_ip = expect.get("ip", "")  # type: ignore[attr-defined]
             try:  # check the real browser against what its language and exit IP imply; never let the check break a launch
                 context.pigeon_audit = audit_identity(context, expect)  # type: ignore[attr-defined]
                 bad = [r for r in context.pigeon_audit if not r["ok"]]
@@ -648,7 +658,8 @@ def run_profile(client: Client, pid: int, *, headless: bool = False,
                 # keeps the window open, serves the session's control channel (so tools like Pigeon can attach), and ends on
                 # window close or a stop request
                 from .session import interactive
-                interactive(context, pid, context.pigeon_info, home=home, log=log, client=client, should_stop=should_stop)
+                interactive(context, pid, context.pigeon_info, home=home, log=log, client=client,
+                            should_stop=should_stop, exit_ip=getattr(context, "pigeon_exit_ip", ""))
     finally:
         restore()
         stop_file.unlink(missing_ok=True)

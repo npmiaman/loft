@@ -301,8 +301,52 @@ def make_app() -> FastAPI:
         from . import engine
         for p in ps:
             p["running_here"] = jobs.alive(f"run-{p['id']}")
+            p["live"] = control.is_live(p["id"], engine.PROFILES)
             p["reddit"] = {"signed_in": reddit_signed_in(engine.PROFILES / str(p["id"]) / "data"), "user": (users or {}).get(p["id"])}
         return ps
+
+    def ensure_unique_proxy(pid: int, c: Client, *, require_proxy: bool = False, unique_ip: bool = False) -> None:
+        """Refuse to start a profile if it lacks a proxy (when required) or collides with another running browser's proxy/exit IP."""
+        strict = unique_ip or os.environ.get("PIGEON_UNIQUE_IP") == "1"
+        need_px = require_proxy or strict or os.environ.get("PIGEON_REQUIRE_PROXY") == "1"
+        if not need_px and not strict:
+            return
+        from . import engine
+        import hashlib
+        target = c.profile(pid)
+        px = target.get("proxy")
+        if not px:
+            raise HTTPException(409, f"Profile {pid} ({target.get('name', pid)}) has no proxy configured. Every Camoufox instance requires a residential proxy.")
+        if not strict:
+            return
+        target_pid_hash = engine.proxy_session_key(px, pid)
+        others = [p for p in with_local(c.profiles(team(c))) if p["id"] != pid and (p.get("live") or p.get("running_here"))]
+        if not others:
+            return
+        other_nets: list[tuple[dict, dict]] = []
+        for o in others:
+            net: dict = {}
+            if control.is_live(o["id"], engine.PROFILES):
+                try:
+                    net = control.request(o["id"], "GET", "/pigeon/status", home=engine.PROFILES, timeout=2.5).get("network") or {}
+                except Exception:
+                    net = {}
+            if not net.get("proxy_id") and o.get("proxy"):
+                net = {**net, "proxy_id": engine.proxy_session_key(o["proxy"], o["id"])}
+            if net.get("proxy_id") and net["proxy_id"] == target_pid_hash:
+                raise HTTPException(409, f"Profile {pid} shares a proxy session with running profile {o['id']} ({o.get('name', o['id'])}). "
+                                         "Each Camoufox instance must have a unique residential IP (use {pid} in the proxy username for a sticky gateway).")
+            other_nets.append((o, net))
+        if any(net.get("exit_ip_id") for _, net in other_nets):
+            exp = engine.expand_proxy_placeholders(dict(px), pid)
+            chk = engine.check_proxy(exp, timeout=10, samples=1)
+            if not chk.get("ok"):
+                raise HTTPException(502, f"Proxy check failed for profile {pid}: {chk.get('error', 'unreachable')}")
+            target_ip_id = hashlib.sha256(chk["ip"].encode()).hexdigest()[:12]
+            for o, net in other_nets:
+                if net.get("exit_ip_id") == target_ip_id:
+                    raise HTTPException(409, f"Profile {pid} resolved to the same residential exit IP already used by running profile "
+                                             f"{o['id']} ({o.get('name', o['id'])}). Each Camoufox instance requires a unique exit IP.")
 
     # ------------------------------------------------------------ UI
     @app.get("/", response_class=HTMLResponse)
@@ -849,9 +893,28 @@ def make_app() -> FastAPI:
 
     @app.post("/v1/profiles/{pid}/start")
     def v1_start(pid: int, body: Optional[dict] = None):
-        args = ["run", str(pid)] + (["--headless"] if (body or {}).get("headless") else [])
+        opts = body or {}
+        ensure_unique_proxy(pid, client(), require_proxy=bool(opts.get("require_proxy")), unique_ip=bool(opts.get("unique_ip")))
+        args = ["run", str(pid)] + (["--headless"] if opts.get("headless") else [])
         jobs.start(f"run-{pid}", args)
         return {"ok": True}
+
+    @app.post("/v1/profiles/{pid}/ctl")
+    def v1_ctl(pid: int, body: dict):
+        """Forward a SessionControl request to a live browser session running on this machine (for remote MCP relays)."""
+        from . import engine
+        method = str(body.get("method") or "GET").upper()
+        if method not in ("GET", "POST"):
+            raise HTTPException(400, "method must be GET or POST")
+        path = str(body.get("path") or "")
+        if not path.startswith("/"):
+            raise HTTPException(400, "path must start with /")
+        return control.request(pid, method, path, body.get("body"), home=engine.PROFILES, timeout=float(body.get("timeout") or 130.0))
+
+    @app.get("/v1/shared/usage")
+    def v1_shared_usage():
+        from . import shared
+        return shared.usage(shared.brain())
 
     @app.post("/v1/profiles/{pid}/stop")
     def v1_stop(pid: int):

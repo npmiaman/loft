@@ -46,29 +46,54 @@ def load_token(env: dict | None = None) -> str:
     return tok
 
 
+def _header_value(scope, name: bytes) -> bytes:
+    for k, v in scope.get("headers") or []:
+        if k == name:
+            return v
+    return b""
+
+
+def _host_allowed(host_hdr: str, allowed: list[str] | None) -> bool:
+    if not allowed:
+        return True
+    h = host_hdr.strip().lower()
+    if not h:
+        return False
+    bare = h.split(":")[0]
+    return h in allowed or f"{bare}:*" in allowed or bare in allowed
+
+
 class BearerAuth:
     """Pure ASGI middleware (so streaming responses aren't buffered): every request but /health needs `Authorization: Bearer <token>`."""
 
-    def __init__(self, app, token: str):
+    def __init__(self, app, token: str, *, relay=None, allowed_hosts_list: list[str] | None = None):
         self.app, self._token = app, token.encode()
+        self.relay = relay
+        self._allowed_hosts = [x.lower() for x in allowed_hosts_list] if allowed_hosts_list else None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             return await self.app(scope, receive, send)
-        if scope["type"] != "http":  # no websockets here
-            if scope["type"] == "websocket":
+        if scope["type"] == "websocket":
+            given = _header_value(scope, b"authorization")
+            scheme, _, tok = given.partition(b" ")
+            host_hdr = _header_value(scope, b"host").decode("latin-1")
+            if (self.relay is None or scope.get("path") != "/ws/node"
+                    or not _host_allowed(host_hdr, self._allowed_hosts)
+                    or scheme.lower() != b"bearer" or not hmac.compare_digest(tok.strip(), self._token)):
                 return await send({"type": "websocket.close", "code": 1008})
+            return await self.app(scope, receive, send)
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
         if scope["path"] in OPEN_PATHS and scope["method"] in ("GET", "HEAD"):
             return await self._reply(send, 200, {"ok": True})
-        given = b""
-        for k, v in scope.get("headers") or []:
-            if k == b"authorization":
-                given = v
-                break
+        given = _header_value(scope, b"authorization")
         scheme, _, tok = given.partition(b" ")
         if scheme.lower() != b"bearer" or not hmac.compare_digest(tok.strip(), self._token):
             return await self._reply(send, 401, {"error": "unauthorized"}, {b"www-authenticate": b"Bearer"})
+        if scope["path"] == "/node" and scope["method"] == "GET":
+            info = self.relay.node_info() if self.relay is not None else None
+            return await self._reply(send, 200, info or {"connected": False})
         from .mcp import REQUEST_NO_SEND
         read_only = any(k == b"x-pigeon-no-send" and v.strip() in (b"1", b"true") for k, v in scope.get("headers") or [])
         reset = REQUEST_NO_SEND.set(True) if read_only else None  # a client can switch sending off for its session, never on
@@ -95,16 +120,20 @@ def allowed_hosts(host: str, port: int, public_hosts: list[str]) -> list[str]:
     return sorted({x for h in out if h for x in (h, f"{h}:*")})
 
 
-def build_app(token: str, *, host: str = "127.0.0.1", port: int = 4430, public_hosts: list[str] | None = None, server=None):
+def build_app(token: str, *, host: str = "127.0.0.1", port: int = 4430, public_hosts: list[str] | None = None, server=None, relay=None):
     """The ASGI app: the MCP server (stateless, plain JSON replies: nothing to lose when it restarts behind a proxy) inside BearerAuth."""
     from mcp.server.transport_security import TransportSecuritySettings
     if server is None:
         from .mcp_server import server
+    hosts = allowed_hosts(host, port, public_hosts or [])
     inner = server.streamable_http_app(
         stateless_http=True, json_response=True, host=host,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
-                                                     allowed_hosts=allowed_hosts(host, port, public_hosts or []), allowed_origins=[]))
-    return BearerAuth(inner, token)
+                                                     allowed_hosts=hosts, allowed_origins=[]))
+    if relay is not None:
+        from starlette.routing import WebSocketRoute
+        inner.router.routes.append(WebSocketRoute("/ws/node", relay.endpoint))
+    return BearerAuth(inner, token, relay=relay, allowed_hosts_list=hosts)
 
 
 def serve(host: str = "127.0.0.1", port: int = 4430, *, send: bool = True, allow_governor: bool = False, require_proxy: bool = True,
@@ -114,10 +143,15 @@ def serve(host: str = "127.0.0.1", port: int = 4430, *, send: bool = True, allow
         raise SystemExit(f"Refusing to listen on {host} without TLS in front. Bind 127.0.0.1 and put Caddy in front of it (deploy/host), "
                          "or pass --insecure if something else already terminates TLS.")
     os.environ["PIGEON_HOSTED"] = "1"  # Loft runs on this machine, not the person's: tools say so where it matters (e.g. adding a proxy)
+    from .mcp import set_relay
     from .mcp_server import configure, server
+    from .relay import RelayHub
+    hub = RelayHub()
+    relay_mode = (os.environ.get("PIGEON_MCP_RELAY") or "auto").strip().lower()
+    set_relay(hub, relay_required=(relay_mode == "only"))
     configure(send=send, allow_governor=allow_governor, require_proxy=require_proxy)
     import uvicorn
-    app = build_app(token, host=host, port=port, public_hosts=public_hosts, server=server)
+    app = build_app(token, host=host, port=port, public_hosts=public_hosts, server=server, relay=hub)
     print(f"Pigeon MCP over HTTP on http://{host}:{port}/mcp  (sends {'on' if send else 'OFF'}, "
-          f"{'proxy required' if require_proxy else 'DIRECT IP ALLOWED'}, token set)", flush=True)
+          f"{'proxy required' if require_proxy else 'DIRECT IP ALLOWED'}, relay={relay_mode}, token set)", flush=True)
     uvicorn.run(app, host=host, port=port, log_level="warning", proxy_headers=False, server_header=False)

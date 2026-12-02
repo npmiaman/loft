@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Callable
 
 from .control import SessionControl
+from .engine import proxy_session_key
 from .agent.attach import PigeonHost
 
 
 def interactive(context, pid: int, info: dict, *, home: Path, log: Callable[[str], None] = print,
                 tick: float = 0.4, host_factory=PigeonHost, client=None,
-                should_stop: Callable[[], bool] = lambda: False) -> None:
+                should_stop: Callable[[], bool] = lambda: False, exit_ip: str = "") -> None:
     """Open the profile's start page, then block until the browser closes. While it is open, the control channel
     is up, and an attached Pigeon agent (if asked for) runs here, on the thread that owns the browser."""
     from playwright.sync_api import TimeoutError as PWTimeout
@@ -32,9 +33,13 @@ def interactive(context, pid: int, info: dict, *, home: Path, log: Callable[[str
     host = host_factory(pid, home, central)
     px = info.get("proxy") or {}  # whether this browser is on a proxy, and its label: never the address or the credentials
     # proxy_id says "same proxy as that profile?" without the address or credentials (a hash of server+username: a gateway that hands each
-    # account its own sticky username is different identities on one host)
-    pid_hash = hashlib.sha256(f"{px.get('server', '')}|{px.get('username', '')}".encode()).hexdigest()[:8] if px else ""
-    host.network = {"proxied": bool(px), "proxy_name": px.get("name") or "", "proxy_id": pid_hash}
+    # account its own sticky username is different identities on one host). exit_ip_id hashes the measured exit IP without exposing it.
+    pid_hash = proxy_session_key(px, pid)
+    net = {"proxied": bool(px), "proxy_name": px.get("name") or "", "proxy_id": pid_hash}
+    ip_val = exit_ip or info.get("exit_ip") or ""
+    if ip_val:
+        net["exit_ip_id"] = hashlib.sha256(ip_val.encode()).hexdigest()[:12]
+    host.network = net
     host.should_stop = should_stop
     ctl = SessionControl(pid, home)
     host.mount(ctl)

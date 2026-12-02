@@ -120,7 +120,7 @@ def test_serving_sets_hosted_mode_and_requires_a_proxy_by_default(monkeypatch):
     assert isinstance(seen["app"], mh.BearerAuth) and seen["run"]["host"] == "127.0.0.1" and seen["run"]["port"] == 4999
     import os
     assert os.environ["PIGEON_HOSTED"] == "1"
-    monkeypatch.delenv("PIGEON_HOSTED", raising=False)
+    os.environ.pop("PIGEON_HOSTED", None)
 
 
 def test_cli_flags_map_to_serve(monkeypatch):

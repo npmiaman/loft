@@ -63,22 +63,43 @@ def _need_reddit(url: str) -> None:
         raise RuntimeError(f"Loft only opens Reddit; {url[:80]!r} isn't a reddit.com URL.")
 
 
+_ACTIVE_RELAY: Any = None
+_ACTIVE_RELAY_REQUIRED: bool = False
+
+
+def set_relay(relay: Any = None, *, relay_required: bool = False) -> None:
+    """Attach the active outbound RelayHub (called by `pigeon mcp --http` when node relaying is enabled)."""
+    global _ACTIVE_RELAY, _ACTIVE_RELAY_REQUIRED
+    _ACTIVE_RELAY, _ACTIVE_RELAY_REQUIRED = relay, relay_required
+
+
 class Backend:
     """Everything the tools do, as plain methods. No MCP types in here, so tests drive it directly."""
 
     def __init__(self, base: str | None = None, key: str | None = None, *, send: bool = True, allow_governor: bool = False, require_proxy: bool = False,
-                 transport: httpx.BaseTransport | None = None, home=None):
+                 transport: httpx.BaseTransport | None = None, home=None, relay: Any = None, relay_required: bool = False,
+                 unique_ip: bool | None = None):
         # Claude's side of the network boundary: local control plane, no proxy (see netguard.py)
         self.base = (base or require_loopback(os.environ.get("PIGEON_API_BASE") or "http://127.0.0.1:4410/v1", "PIGEON_API_BASE")).rstrip("/")
         self.key = key or os.environ.get("PIGEON_API_KEY") or _local_key()
         self._send = send
         self.allow_governor = allow_governor
         self.require_proxy = require_proxy
+        self.unique_ip = (require_proxy or os.environ.get("PIGEON_UNIQUE_IP") == "1") if unique_ip is None else unique_ip
+        self.relay = relay
+        self.relay_required = relay_required
         from . import allowance
         self.max_live = allowance.browsers()  # the plan: one browser = one profile
         self.home = home
         self._claude_writes_on: set[int] = set()
         self.http = direct_client(base_url=self.base, headers={"X-API-Key": self.key}, timeout=30.0, transport=transport)
+
+    def _relay_active(self) -> Any:
+        hub = self.relay if self.relay is not None else _ACTIVE_RELAY
+        req = self.relay_required or _ACTIVE_RELAY_REQUIRED
+        if hub is not None and (hub.has_node() or req):
+            return hub
+        return None
 
     @property
     def send(self) -> bool:
@@ -86,9 +107,18 @@ class Backend:
         return self._send and not REQUEST_NO_SEND.get()
 
     # ---- profiles (the desktop app's /v1 API) ----
-    def _api(self, method: str, path: str, body: dict | None = None) -> Any:
+    def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> Any:
+        hub = self._relay_active()
+        if hub is not None:
+            status, data = hub.request(method, path, body, timeout=timeout)
+            if status == 401:
+                raise RuntimeError("The Pigeon API key was rejected on the user browser node.")
+            if not (200 <= status < 300):
+                detail = data.get("detail", str(data)) if isinstance(data, dict) else str(data)
+                raise RuntimeError(f"Pigeon API {status}: {detail}")
+            return data if data is not None else {}
         try:
-            r = self.http.request(method, path, json=body)
+            r = self.http.request(method, path, json=body, timeout=timeout)
         except httpx.ConnectError:
             raise RuntimeError("The Pigeon app isn't running. Start it with `pigeon app --no-window` (it serves the API on :4410).")
         if r.status_code == 401:
@@ -100,14 +130,22 @@ class Backend:
 
     def profiles(self) -> list[dict]:
         keep = ("id", "name", "os", "running", "tags", "notes", "proxy_host", "start_url")
-        return [{k: p[k] for k in keep if k in p} | {"live": control.is_live(p["id"], self.home)} for p in self._api("GET", "/profiles")]
+        relayed = self._relay_active() is not None
+        return [{k: p[k] for k in keep if k in p} | {"live": bool(p.get("live")) if relayed else control.is_live(p["id"], self.home)}
+                for p in self._api("GET", "/profiles")]
+
+    def _is_live(self, pid: int) -> bool:
+        if self._relay_active() is not None:
+            return any(p["id"] == pid and p["live"] for p in self.profiles())
+        return control.is_live(pid, self.home)
 
     def profile_start(self, pid: int, headless: bool = False, _live_count: int | None = None, wait: float = 0.0) -> dict:
         live = _live_count if _live_count is not None else len([p for p in self._live() if p["id"] != pid])
         if live >= self.max_live:
             raise RuntimeError(f"{live} profiles are already running (limit {self.max_live}: each is a full browser). Stop one with profile_stop, "
                                "or raise PIGEON_MAX_LIVE_PROFILES if this machine can take more.")
-        self._api("POST", f"/profiles/{pid}/start", {"headless": headless})
+        self._api("POST", f"/profiles/{pid}/start",
+                  {"headless": headless, "require_proxy": self.require_proxy, "unique_ip": self.unique_ip})
         if wait <= 0:
             return {"ok": True, "note": "Starting. Poll agent_status(id) until it answers; Camoufox takes a few seconds to launch. Then call proxy_check(id) and ask the person about the proxy if it isn't connected."}
         # Wait here until the agent answers, so callers never poll a browser that is still booting
@@ -128,6 +166,8 @@ class Backend:
 
     def shared_limits(self) -> dict:
         """What's left of the team's shared DM / comment / post pool (all accounts together, last 24h)."""
+        if self._relay_active() is not None:
+            return self._api("GET", "/shared/usage")
         from . import shared
         try:
             return shared.usage(shared.brain())
@@ -142,7 +182,7 @@ class Backend:
         configured = bool(prof.get("proxy_host"))
         out: dict = {"id": pid, "name": prof.get("name"), "proxy_configured": configured, "proxy_host": prof.get("proxy_host") or None}
         live_on: bool | None = None
-        if control.is_live(pid, self.home):
+        if self._is_live(pid):
             net = self.status(pid).get("network") or {}
             live_on = net.get("proxied")
             out["running_on_proxy"] = live_on
@@ -163,6 +203,10 @@ class Backend:
         """Open the Loft app (Accounts page) in the person's browser so they can add or change a proxy themselves. Claude never handles the proxy's credentials."""
         import webbrowser
         url = self.base.rsplit("/v1", 1)[0] + "/#accounts"
+        if self._relay_active() is not None:
+            who = f" Profile {pid}: open its menu, choose Edit, and fill in Proxy (use Test to check it)." if pid is not None else ""
+            return {"opened": False, "url": url, "relayed": True,
+                    "note": f"Loft is running on your computer at {url}.{who} Ask the person to tell you when it's saved, then call proxy_check again."}
         if os.environ.get("PIGEON_HOSTED"):  # Loft runs on a server: a browser opened here would open on the server, where nobody is looking
             who = f" Profile {pid}: open its menu, choose Edit, and fill in Proxy (use Test to check it)." if pid is not None else ""
             return {"opened": False, "url": url, "hosted": True,
@@ -184,6 +228,9 @@ class Backend:
 
     # ---- the agent inside a running session (control channel) ----
     def _ctl(self, pid: int, method: str, path: str, body: dict | None = None, timeout: float = 130.0) -> dict:
+        if self._relay_active() is not None:
+            return self._api("POST", f"/profiles/{pid}/ctl", {"method": method, "path": path, "body": body, "timeout": timeout},
+                             timeout=timeout + 5.0)
         try:
             return control.request(pid, method, path, body, home=self.home, timeout=timeout)
         except PigeonError as e:
@@ -287,11 +334,15 @@ class Backend:
         for p in self._live():
             try:
                 st = self.status(p["id"])
-                out.append({"id": p["id"], "name": p["name"], "state": st.get("state"), "job": st.get("job"), "last": st.get("last"),
-                            "dms_today": (st.get("daily") or {}).get("count"), "cap": st.get("cap"), "leads": st.get("leads"),
-                            "error": st.get("error"), "proxied": (st.get("network") or {}).get("proxied"),
-                            "proxy_name": (st.get("network") or {}).get("proxy_name") or None,
-                            "proxy_id": (st.get("network") or {}).get("proxy_id") or None})
+                net = st.get("network") or {}
+                row = {"id": p["id"], "name": p["name"], "state": st.get("state"), "job": st.get("job"), "last": st.get("last"),
+                       "dms_today": (st.get("daily") or {}).get("count"), "cap": st.get("cap"), "leads": st.get("leads"),
+                       "error": st.get("error"), "proxied": net.get("proxied"),
+                       "proxy_name": net.get("proxy_name") or None,
+                       "proxy_id": net.get("proxy_id") or None}
+                if net.get("exit_ip_id"):
+                    row["exit_ip_id"] = net["exit_ip_id"]
+                out.append(row)
             except RuntimeError as e:
                 out.append({"id": p["id"], "name": p["name"], "error": str(e)})
         for row, why in self._fleet_warnings(out).items():
@@ -303,15 +354,23 @@ class Backend:
         """Per profile id: why this account is at risk. Accounts on one IP get linked by Reddit; an unproxied one is on the person's own IP."""
         out: dict[int, str] = {}
         by_proxy: dict[str, list[int]] = {}
+        by_exit: dict[str, list[int]] = {}
         for r in rows:
             if r.get("proxied") is False:
                 out[r["id"]] = "not on a proxy: this account uses the person's own IP"
-            elif r.get("proxy_id"):
-                by_proxy.setdefault(r["proxy_id"], []).append(r["id"])
+            else:
+                if r.get("proxy_id"):
+                    by_proxy.setdefault(r["proxy_id"], []).append(r["id"])
+                if r.get("exit_ip_id"):
+                    by_exit.setdefault(r["exit_ip_id"], []).append(r["id"])
         for ids in by_proxy.values():
             if len(ids) > 1:
                 for i in ids:
                     out[i] = f"shares one proxy with profile(s) {', '.join(str(x) for x in ids if x != i)}: Reddit links accounts on the same IP. Give each its own."
+        for ids in by_exit.values():
+            if len(ids) > 1:
+                for i in ids:
+                    out.setdefault(i, f"shares an exit IP with profile(s) {', '.join(str(x) for x in ids if x != i)}: Reddit links accounts on the same IP. Give each its own.")
         return out
 
     # ---- many profiles at once ----
