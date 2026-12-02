@@ -24,14 +24,14 @@ COPY pigeon /build/pigeon
 COPY --from=web /src/pigeon/web_ui /build/pigeon/web_ui
 RUN pip install --no-cache-dir "/build[client,server,mcp]" && rm -rf /build
 
-# The browser (~1.3 GB) goes in the image, outside the data volume, so a restart never downloads it again.
+# The browser (~1.3 GB) goes in the image, outside the data volume, so a restart never downloads it again (the pigeon user owns it, below).
 ENV XDG_CACHE_HOME=/opt/cache
 RUN mkdir -p /opt/cache && pigeon fetch-browser && chmod -R a+rX /opt/cache
 
 COPY --from=ext /src/extension/.output/firefox-mv3 /opt/pigeon-extension
 COPY deploy/host/entrypoint.sh /entrypoint.sh
 
-RUN useradd --system --create-home --home-dir /data/home --uid 10001 pigeon && mkdir -p /data/server && chown -R pigeon /data && chmod +x /entrypoint.sh
+RUN useradd --system --create-home --home-dir /data/home --uid 10001 pigeon && mkdir -p /data/server && chown -R pigeon /data /opt/cache && chmod +x /entrypoint.sh  # Camoufox writes its fontconfig into the cache at every launch
 ENV HOME=/data/home DISPLAY=:99 PYTHONUNBUFFERED=1 PIGEON_EXTENSION_SRC=/opt/pigeon-extension PIGEON_MAX_LIVE_PROFILES=2
 USER pigeon
 WORKDIR /data/home

@@ -58,6 +58,7 @@ ssh -L 4410:127.0.0.1:4410 -L 6080:127.0.0.1:6080 <you>@<server>
 - Only `/mcp` and `/health` are reachable publicly (Caddy serves nothing else). `/health` answers `{"ok": true}` and nothing more.
 - Limits still apply: each account's daily cap and active hours, the team's shared DM/comment/post pool, and the browser allowance.
 
-## Not verified
-- The Docker image, the compose file and the Caddyfile were **not built or run** by me (no Docker daemon on the machine they were written on). What *was* run: the real server, app, first-boot setup and MCP processes through `entrypoint.sh` with a stub screen (`tests/test_host_entrypoint.py`), the HTTP transport and its auth (`tests/test_mcp_http.py`), and Claude Code connecting over HTTP with the token.
-- Not tried on a VPS: Camoufox on Debian in a container (it may need `--cap-add`/a seccomp change if Firefox's sandbox is blocked), the virtual screen and VNC, and Caddy's certificate. Expect to fix something on the first boot and tell me what the log says.
+## What was tested, and what wasn't
+- **Built and run** (arm64, in a 4 GB Docker VM on a Mac): the image builds; the container starts; first boot creates the owner, installs the extension and makes the team; the MCP answers over HTTP (bad or missing token 401, wrong Host 421, `/health` open, 52 tools); Loft's UI, noVNC and the VNC screen are up; **Camoufox launches on the virtual screen and the agent attaches**; a job on a profile with no proxy is refused; a read-only session can't send; `docker stop` exits cleanly in about a second. One running browser took the container from about 0.3 GB to 1.45 GB.
+- The Caddyfile passes `caddy validate`.
+- **Not tested:** x86 (Hostinger's VPS plans are x86; only the ARM build was run), a real VPS and its firewall, Caddy getting a real certificate, signing in to Reddit through noVNC, a profile on a real proxy, the compose file itself (no compose plugin here), and restarting with data kept in the named volume. Tell me what the first boot log says if anything fails.
