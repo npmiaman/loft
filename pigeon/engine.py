@@ -472,6 +472,54 @@ def format_audit(rows: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------- launch + sync
+class RunLock:
+    """The run lock of an open profile, kept alive. It expires after ~2 minutes without a heartbeat (a laptop that sleeps
+    or loses the network for that long loses it); `renew` re-takes it afterwards so the session can still be saved, but
+    only while nobody else has saved a newer version in the meantime (never overwrite another session's work)."""
+
+    def __init__(self, client: Client, pid: int, token: str, version: int, log: Callable[[str], None] = print):
+        self.client, self.pid, self.token, self.version, self.log = client, pid, token, version, log
+        self.lost = False
+
+    def renew(self) -> bool:
+        try:
+            self.client.heartbeat(self.pid, self.token)
+            self.lost = False
+            return True
+        except PigeonError as e:
+            if e.status not in (401, 423):
+                self.log(f"heartbeat failed: {e}")
+                return False
+            return self._retake()
+        except Exception as e:  # network down: keep the browser running, try again next beat
+            self.log(f"heartbeat failed: {e}")
+            return False
+
+    def _retake(self) -> bool:
+        try:
+            lk = self.client.lock(self.pid)
+        except PigeonError as e:
+            if not self.lost:
+                self.log(f"run lock lost and could not be re-taken ({e})")
+            self.lost = True
+            return False
+        except Exception as e:
+            self.log(f"run lock lost; server unreachable ({e})")
+            self.lost = True
+            return False
+        if lk.get("version") != self.version:  # someone saved a newer version while we were away: do not overwrite it
+            try:
+                self.client.unlock(self.pid, lk["lock"])
+            except Exception:
+                pass
+            self.log(f"run lock lost and v{lk.get('version')} was saved meanwhile (this session started from v{self.version}); not re-taking it")
+            self.lost = True
+            return False
+        self.token, self.lost = lk["lock"], False
+        self.log("run lock was lost (sleep or network); re-taken, nothing else changed in the meantime")
+        return True
+
+
 @contextmanager
 def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path = PROFILES,
                  log: Callable[[str], None] = print, result: Optional[dict] = None) -> Iterator:
@@ -489,15 +537,13 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
     tid = info["team_id"]
     lk = client.lock(pid)
     lock_tok, server_v = lk["lock"], lk["version"]
+    keeper = RunLock(client, pid, lock_tok, server_v, log)
     local = LocalProfile(pid, home)
     stop = threading.Event()
 
     def beat():
         while not stop.wait(30):
-            try:
-                client.heartbeat(pid, lock_tok)
-            except Exception as e:  # keep the browser running; upload will report a lost lock
-                log(f"heartbeat failed: {e}")
+            keeper.renew()  # re-takes the lock after a sleep or network loss instead of failing the save
 
     try:
         if local.version != server_v or not local.data.exists():
@@ -554,8 +600,9 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
         stop.set()
 
         blob = pack(local.data)
+        keeper.renew()  # the lock may have lapsed while the laptop slept: take it back before saving
         try:
-            up = client.upload(pid, lock_tok, server_v, blob, tid=tid)
+            up = client.upload(pid, keeper.token, server_v, blob, tid=tid)
             local.set_version(up["version"])
             log(f"synced v{up['version']} ({len(blob) // 1024} KB)")
             if result is not None:
@@ -570,7 +617,7 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
     finally:
         stop.set()
         try:
-            client.unlock(pid, lock_tok)
+            client.unlock(pid, keeper.token)
         except PigeonError:
             pass
 
@@ -586,15 +633,13 @@ def open_data(client: Client, pid: int, *, home: Path = PROFILES, log: Callable[
     tid = info["team_id"]
     lk = client.lock(pid)
     lock_tok, server_v = lk["lock"], lk["version"]
+    keeper = RunLock(client, pid, lock_tok, server_v, log)
     local = LocalProfile(pid, home)
     stop = threading.Event()
 
     def beat():
         while not stop.wait(30):
-            try:
-                client.heartbeat(pid, lock_tok)
-            except Exception as e:
-                log(f"heartbeat failed: {e}")
+            keeper.renew()
 
     try:
         if local.version != server_v or not local.data.exists():
@@ -615,8 +660,9 @@ def open_data(client: Client, pid: int, *, home: Path = PROFILES, log: Callable[
             err = e
         stop.set()
         blob = pack(local.data)
+        keeper.renew()
         try:
-            up = client.upload(pid, lock_tok, server_v, blob, tid=tid)
+            up = client.upload(pid, keeper.token, server_v, blob, tid=tid)
             local.set_version(up["version"])
             log(f"synced v{up['version']} ({len(blob) // 1024} KB)")
             if result is not None:
@@ -631,7 +677,7 @@ def open_data(client: Client, pid: int, *, home: Path = PROFILES, log: Callable[
     finally:
         stop.set()
         try:
-            client.unlock(pid, lock_tok)
+            client.unlock(pid, keeper.token)
         except PigeonError:
             pass
 
