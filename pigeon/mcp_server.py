@@ -21,7 +21,8 @@ from pigeon.engine import prepare_launch, check_proxy
 from pigeon.agent import governor
 from pigeon import shared
 from pigeon.agent.bridge import Bridge
-from pigeon.mcp import INSTRUCTIONS
+from pigeon import analytics as an
+from pigeon.mcp import INSTRUCTIONS, tracked_tool
 from pigeon.netguard import direct_client
 from pigeon.reddit_only import install_guard, is_reddit_url
 from pigeon.logging_sop import (
@@ -115,6 +116,7 @@ def _get_profile_info(profile_dir: Optional[str] = None) -> dict:
 # ==============================================================================
 
 @server.tool()
+@tracked_tool
 def get_profile_status(profile_dir: Optional[str] = None) -> dict:
     """Inspects the persistent profile, active proxy status, and exit identity.
 
@@ -159,6 +161,7 @@ def get_profile_status(profile_dir: Optional[str] = None) -> dict:
 
 
 @server.tool()
+@tracked_tool
 def browse_reddit_feed(subreddit: str = "webdev", sort: str = "hot", max_posts: int = 10, profile_dir: Optional[str] = None) -> dict:
     """Browses a subreddit feed using the anti-detect browser and extracts candidate posts.
 
@@ -207,6 +210,7 @@ def browse_reddit_feed(subreddit: str = "webdev", sort: str = "hot", max_posts: 
 
 
 @server.tool()
+@tracked_tool
 def read_reddit_thread(url: str, dwell_seconds: int = 12, profile_dir: Optional[str] = None) -> dict:
     """Reads a Reddit discussion thread with human dwell time, returning post content and top comments.
 
@@ -249,6 +253,7 @@ def read_reddit_thread(url: str, dwell_seconds: int = 12, profile_dir: Optional[
 
 
 @server.tool()
+@tracked_tool
 def post_reddit_comment(thread_url: str, comment_text: str, dry_run: bool = True, profile_dir: Optional[str] = None) -> dict:
     """Publishes a comment to a Reddit thread with anti-detect typing pacing and captures proof.
 
@@ -388,6 +393,7 @@ def _live_comment(thread_url: str, comment_text: str, profile_dir: Optional[str]
 
 
 @server.tool()
+@tracked_tool
 def send_reddit_dm(recipient: str, message: str, dry_run: bool = True, profile_dir: Optional[str] = None) -> dict:
     """Sends a direct message to a Reddit user via Chat with delivery verification.
 
@@ -549,6 +555,7 @@ def _live_dm(clean_user: str, message: str, profile_dir: Optional[str]) -> dict:
 
 
 @server.tool()
+@tracked_tool
 def configure_logging_sop(preset: str = "standard", custom_config: Optional[dict] = None, profile_dir: Optional[str] = None) -> dict:
     """Updates the Agency Logging SOP policy (standard, full, safety_only, stealth, custom).
 
@@ -579,6 +586,7 @@ def configure_logging_sop(preset: str = "standard", custom_config: Optional[dict
 
 
 @server.tool()
+@tracked_tool
 def get_proof_screenshot(image_path: str) -> dict:
     """Loads a captured proof screenshot file and returns its base64 data for multimodal agent inspection.
 
@@ -640,6 +648,7 @@ def _parse_public_listing(data: Any, limit: int) -> dict:
 
 
 @server.tool()
+@tracked_tool
 def read_public_reddit(subreddit: str = "", url: str = "", sort: str = "hot", query: str = "", limit: int = 10) -> dict:
     """Reads public Reddit feeds, searches, or threads off-proxy via Reddit JSON (0 residential proxy bytes used).
 
@@ -675,4 +684,12 @@ def configure(send: bool = True, allow_governor: bool = False, require_proxy: bo
 def run(send: bool = True, allow_governor: bool = False, require_proxy: bool = False) -> None:
     """Serve over stdio (Claude Code and the VS Code panel start this themselves)."""
     configure(send, allow_governor, require_proxy)
-    server.run(transport="stdio")
+    an.set_surface("mcp")
+    an.track("mcp_server_started", transport="stdio", is_no_send=not send, is_governor_allowed=allow_governor,
+             is_proxy_required=require_proxy, mode="no_send" if not send else "send")
+    t0 = time.time()
+    try:
+        server.run(transport="stdio")
+    finally:
+        an.track("mcp_server_stopped", transport="stdio", duration_ms=int((time.time() - t0) * 1000))
+        an.flush(2.0)

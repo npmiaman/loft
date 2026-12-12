@@ -1,5 +1,6 @@
 "use client";
 import * as React from "react";
+import { track } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 import { PageHead } from "../ui/bits";
 import { ActivityLogPane, MembersPane } from "./settings";
@@ -21,7 +22,7 @@ export function TeamPage({ tab, onTab }: { tab: TeamTab; onTab: (t: TeamTab) => 
       <PageHead title="Team" sub={cur.hint} />
       <div role="tablist" aria-label="Team" className="mb-5 flex gap-1 overflow-x-auto border-b border-line">
         {TEAM_TABS.map((t) => (
-          <button key={t.id} type="button" role="tab" id={`team_tab_${t.id}`} aria-selected={t.id === cur.id} onClick={() => onTab(t.id)}
+          <button key={t.id} type="button" role="tab" id={`team_tab_${t.id}`} aria-selected={t.id === cur.id} onClick={() => { track("team_tab_clicked", { tab: t.id }); onTab(t.id); }}
             className={cn("-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition-colors",
               t.id === cur.id ? "border-ink text-ink" : "border-transparent text-mute hover:text-ink")}>{t.label}</button>
         ))}

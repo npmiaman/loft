@@ -20,7 +20,7 @@
     "test:loft": "tsx tests/loft-mode.test.ts",
     "scout:backend": "tsx backend/server.ts",
     "postinstall": "node scripts/vendor-ocr.mjs && wxt prepare",
-    "test:logic": "tsx tests/logic.test.ts && tsx tests/loft-mode.test.ts && tsx tests/scout.test.ts && tsx tests/backend.test.ts",
+    "test:logic": "tsx tests/logic.test.ts && tsx tests/loft-mode.test.ts && tsx tests/scout.test.ts && tsx tests/backend.test.ts && tsx tests/telemetry.test.ts",
     "test:e2e": "node tests/e2e/run.mjs && node tests/e2e/human.mjs && node tests/e2e/ui.mjs && node tests/e2e/agent.mjs && node tests/e2e/warmup.mjs && node tests/e2e/phase0.mjs && node tests/e2e/phase3.mjs"
   },
   "dependencies": {

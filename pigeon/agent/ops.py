@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .. import analytics as an
 from . import brain
 from .central import CentralBrain
 from .llm import Llm
@@ -566,11 +567,30 @@ STATE_OPS: dict[str, Callable[[Ctx, dict], dict]] = {
 BROWSER_OPS = ("run", "setup", "discover", "send", "post", "replies", "reply", "reply_comment", "read_chat", "scan", "submit", "doctor")
 
 
-def run_state_op(c: Ctx, name: str, args: dict | None = None) -> dict:
+# read-only operations the pages poll: not worth an event each (the desktop app's api_request already counts them)
+READ_OPS = {"status", "product_show", "template_show", "template_preview", "leads_list", "leads_export", "opps_list", "engagements_list",
+            "ideas_list", "posts_list", "team_show"}
+PRIVATE_SETTINGS = {"my_username", "ai_guidance"}  # never sent, not even their value's type
+
+
+def run_state_op(c: Ctx, name: str, args: dict | None = None, live: bool = False) -> dict:
     fn = STATE_OPS.get(name)
     if not fn:
         raise KeyError(name)
-    return fn(c, args or {})
+    a = args or {}
+    if name in READ_OPS:
+        return fn(c, a)
+    with an.timed("agent_op_called", surface="agent", op=name, arg_names=sorted(a)[:20], is_live=live, has_central=c.brain is not None) as t:
+        out = fn(c, a)
+        if isinstance(out, dict):
+            t.set(**{k: v for k, v in out.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and k.endswith(("count", "added", "imported", "cleared"))})
+    if name == "settings_set":
+        pairs = a.get("pairs") or {}
+        names = sorted(pairs)
+        an.track("settings_changed", surface="agent", setting="agent", keys=names, key_count=len(names), is_warmup_restarted=bool(a.get("restart_warmup")),
+                 values={k: c.st.settings.get(k) for k in names if k not in PRIVATE_SETTINGS
+                         and isinstance(c.st.settings.get(k), (bool, int, float, str)) and len(str(c.st.settings.get(k))) <= 40})
+    return out
 
 
 def run_browser_op(agent, name: str, args: dict | None = None) -> dict:

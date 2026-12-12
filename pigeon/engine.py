@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from .compat import env
+from . import analytics as an
 from . import crypto
 from .client import HOME, Client, PigeonError
 
@@ -486,6 +487,7 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
         with open_profile(Client(persist=True), 12) as ctx:
             page = ctx.new_page(); page.goto("https://example.com")
     """
+    import time
     info = client.launch_info(pid)
     if not info.get("fingerprint"):
         raise PigeonError(500, "profile has no fingerprint")
@@ -495,6 +497,8 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
     lock_tok, server_v = lk["lock"], lk["version"]
     local = LocalProfile(pid, home)
     stop = threading.Event()
+    phase, t_open = "sync_down", time.perf_counter()  # for analytics: where a failure happened
+    base = dict(profile_id=pid, is_headless=headless, has_proxy=bool(info.get("proxy")), os=info.get("os"))
 
     def beat():
         while not stop.wait(30):
@@ -507,8 +511,11 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
         if local.version != server_v or not local.data.exists():
             if server_v > 0:
                 log(f"pulling v{server_v}")
+                t0 = time.perf_counter()
                 _, blob = client.download(pid, server_v, tid=tid)
                 unpack(blob, local.data)
+                an.track("profile_synced_down", **base, kind="browser", ok=True, size_bytes=len(blob or b""), version=server_v,
+                         duration_ms=int((time.perf_counter() - t0) * 1000))
             else:
                 if local.data.exists():
                     shutil.rmtree(local.data)
@@ -516,6 +523,7 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
             local.set_version(server_v)
         threading.Thread(target=beat, daemon=True).start()
 
+        phase = "launch"
         from camoufox.sync_api import Camoufox
         expect: dict = {}
         opts = prepare_launch(info, local.data, headless, seed=str(pid), log=log, expect=expect)
@@ -527,7 +535,9 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
         if device_proxy_env():  # the browser is not affected: a profile's proxy is set on the profile, never taken from the machine
             log(f"note: {', '.join(device_proxy_env()[:3])} is set on this machine; Loft ignores it for browsers (only the profile's proxy applies)")
         err: Optional[BaseException] = None
+        t_launch = time.perf_counter()
         with Camoufox(**opts) as context:
+            phase, t_session = "session", time.perf_counter()
             context.pigeon_info = info  # type: ignore[attr-defined]
             context.pigeon_exit_ip = expect.get("ip", "")  # type: ignore[attr-defined]
             try:  # check the real browser against what its language and exit IP imply; never let the check break a launch
@@ -547,30 +557,48 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
                 log(f"(identity audit skipped: {type(e).__name__}: {str(e)[:80]})")
             from .reddit_only import install_guard
             install_guard(context, log)  # after the identity audit (which uses about:blank); from here on, Reddit only
+            audit = getattr(context, "pigeon_audit", []) or []
+            an.track("browser_launched", **base, ok=True, duration_ms=int((time.perf_counter() - t_launch) * 1000),
+                     has_extension=bool(opts.get("addons")), audit_count=len(audit), audit_mismatch_count=sum(1 for r in audit if not r.get("ok")),
+                     has_exit_ip=bool(expect.get("ip")), canvas=info.get("canvas"))
             try:
                 yield context
             except BaseException as e:  # still sync what the session did, then re-raise
                 err = e
+                if not isinstance(e, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                    an.capture_exception(e, **base, phase="session")
                 try:
                     client.post_audit(tid, "infra.error", pid, f"{type(e).__name__}: {str(e)[:100]}")
                 except Exception:
                     pass
+        an.track("browser_closed", **base, ok=err is None, duration_ms=int((time.perf_counter() - t_session) * 1000),
+                 error_kind=an.error_kind(err) if err is not None else None)
         stop.set()
 
+        phase, t0 = "sync_up", time.perf_counter()
         blob = pack(local.data)
         try:
             up = client.upload(pid, lock_tok, server_v, blob, tid=tid)
             local.set_version(up["version"])
             log(f"synced v{up['version']} ({len(blob) // 1024} KB)")
+            an.track("profile_synced_up", **base, kind="browser", ok=True, size_bytes=len(blob), version=up["version"],
+                     duration_ms=int((time.perf_counter() - t0) * 1000))
             if result is not None:
                 result.update(version=up["version"], bytes=len(blob))
         except PigeonError as e:
+            an.track("profile_synced_up", **base, kind="browser", ok=False, size_bytes=len(blob), error_kind=an.error_kind(e),
+                     duration_ms=int((time.perf_counter() - t0) * 1000), is_kept_locally=True)
             keep = local.root / f"unsynced-{server_v}.zip"
             keep.write_bytes(blob)
             log(f"upload failed ({e}); kept local copy at {keep}")
             raise
         if err is not None:
             raise err
+    except BaseException as e:
+        if phase in ("sync_down", "launch") and not isinstance(e, (KeyboardInterrupt, GeneratorExit)):
+            an.track("browser_launched" if phase == "launch" else "profile_synced_down", **base, ok=False, phase=phase,
+                     error_kind=an.error_kind(e), duration_ms=int((time.perf_counter() - t_open) * 1000))
+        raise
     finally:
         stop.set()
         try:
@@ -601,11 +629,15 @@ def open_data(client: Client, pid: int, *, home: Path = PROFILES, log: Callable[
                 log(f"heartbeat failed: {e}")
 
     try:
+        import time
         if local.version != server_v or not local.data.exists():
             if server_v > 0:
                 log(f"pulling v{server_v}")
+                t0 = time.perf_counter()
                 _, blob = client.download(pid, server_v, tid=tid)
                 unpack(blob, local.data)
+                an.track("profile_synced_down", profile_id=pid, kind="data", ok=True, size_bytes=len(blob or b""), version=server_v,
+                         duration_ms=int((time.perf_counter() - t0) * 1000))
             else:
                 if local.data.exists():
                     shutil.rmtree(local.data)
@@ -618,14 +650,19 @@ def open_data(client: Client, pid: int, *, home: Path = PROFILES, log: Callable[
         except BaseException as e:  # still sync what was done, then re-raise
             err = e
         stop.set()
+        t0 = time.perf_counter()
         blob = pack(local.data)
         try:
             up = client.upload(pid, lock_tok, server_v, blob, tid=tid)
             local.set_version(up["version"])
             log(f"synced v{up['version']} ({len(blob) // 1024} KB)")
+            an.track("profile_synced_up", profile_id=pid, kind="data", ok=True, size_bytes=len(blob), version=up["version"],
+                     duration_ms=int((time.perf_counter() - t0) * 1000))
             if result is not None:
                 result.update(version=up["version"], bytes=len(blob))
         except PigeonError as e:
+            an.track("profile_synced_up", profile_id=pid, kind="data", ok=False, size_bytes=len(blob), error_kind=an.error_kind(e),
+                     duration_ms=int((time.perf_counter() - t0) * 1000))
             keep = local.root / f"unsynced-{server_v}.zip"
             keep.write_bytes(blob)
             log(f"upload failed ({e}); kept local copy at {keep}")

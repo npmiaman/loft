@@ -2,7 +2,8 @@
 import { Eye, EyeOff } from "lucide-react";
 import { motion } from "motion/react";
 import * as React from "react";
-import { api } from "@/lib/api";
+import { setBasePage, track, trackFirstAction } from "@/lib/analytics";
+import { api, ApiError, classifyError } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Field, Input } from "./ui/field";
 import { AuthPage } from "./ui/auth-page";
@@ -15,8 +16,8 @@ function PasswordInput({ value, onChange, autoComplete }: { value: string; onCha
   const [shown, setShown] = React.useState(false);
   return (
     <div className="relative">
-      <Input id="pw" type={shown ? "text" : "password"} autoComplete={autoComplete} value={value} onChange={(e) => onChange(e.target.value)} className="pr-10" />
-      <button type="button" onClick={() => setShown(!shown)} aria-label={shown ? "Hide password" : "Show password"}
+      <Input id="pw" type={shown ? "text" : "password"} autoComplete={autoComplete} value={value} onChange={(e) => onChange(e.target.value)} className="pr-10 ph-no-capture" data-ph-mask />
+      <button type="button" onClick={() => { track("auth_password_visibility_toggled", { shown: !shown }); setShown(!shown); }} aria-label={shown ? "Hide password" : "Show password"}
         className="absolute inset-y-0 right-0 grid w-10 place-items-center text-mute hover:text-ink">
         {shown ? <EyeOff className="size-4" aria-hidden /> : <Eye className="size-4" aria-hidden />}
       </button>
@@ -49,23 +50,42 @@ export function Login({ server, onDone }: { server?: string; onDone: () => Promi
 
   const first = !!status?.reachable && status.accounts === false;
   const up = mode === "up";
+  React.useEffect(() => {
+    if (!mode) return;
+    setBasePage(mode === "up" ? "/auth/signup" : "/auth/login", { mode: mode === "up" ? "signup" : "signin", is_first_account: first });
+  }, [mode, first]);
+
   const set = (k: keyof typeof f) => (v: string) => { setF((x) => ({ ...x, [k]: v })); setErr(""); };
   const ev = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => set(k)(e.target.value);
-  const switchTo = (m: Mode) => { setMode(m); setErr(""); };
+  const switchTo = (m: Mode) => {
+    track("auth_mode_switched", { to_mode: m === "up" ? "signup" : "signin" });
+    setMode(m);
+    setErr("");
+  };
 
   async function submit() {
+    trackFirstAction("auth_submit");
     setErr("");
+    const authMode = up ? "signup" : "signin";
     const email = f.email.trim();
-    if (!email) return setErr("Enter your email.");
-    if (!/^\S+@\S+\.\S+$/.test(email)) return setErr("That doesn't look like an email address.");
-    if (!f.password) return setErr(up ? "Choose a password." : "Enter your password.");
-    if (up && f.password.length < 8) return setErr("Choose a password of at least 8 characters.");
+    if (!email) { track("auth_validation_failed", { mode: authMode, reason: "missing_email" }); return setErr("Enter your email."); }
+    if (!/^\S+@\S+\.\S+$/.test(email)) { track("auth_validation_failed", { mode: authMode, reason: "invalid_email" }); return setErr("That doesn't look like an email address."); }
+    if (!f.password) { track("auth_validation_failed", { mode: authMode, reason: "missing_password" }); return setErr(up ? "Choose a password." : "Enter your password."); }
+    if (up && f.password.length < 8) { track("auth_validation_failed", { mode: authMode, reason: "short_password" }); return setErr("Choose a password of at least 8 characters."); }
     setBusy(true);
+    const t0 = performance.now();
+    track("auth_started", { mode: authMode, is_first_account: first, has_name: !!f.name.trim(), has_invite: !!f.invite.trim() });
     try {
       await api("POST", "/login", { server: "", email, password: f.password, signup: up, name: up ? f.name.trim() : "",
         invite: up && !first ? f.invite.trim() || null : null });
+      track("auth_succeeded", { mode: authMode, is_first_account: first, duration_ms: Math.round(performance.now() - t0) });
       await onDone();
-    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    } catch (e) {
+      const msg = (e as Error).message;
+      const code = e instanceof ApiError ? e.status : 0;
+      track("auth_failed", { mode: authMode, is_first_account: first, duration_ms: Math.round(performance.now() - t0), error_kind: classifyError(msg, code) });
+      setErr(msg);
+    } finally { setBusy(false); }
   }
 
   if (!mode) {
@@ -91,13 +111,13 @@ export function Login({ server, onDone }: { server?: string; onDone: () => Promi
           <Field label="Password" hint={up ? "At least 8 characters." : undefined}>
             <PasswordInput value={f.password} onChange={set("password")} autoComplete={up ? "new-password" : "current-password"} />
           </Field>
-          {up && !first && <Field label="Invite code" hint="From the teammate who invited you."><Input id="inv" value={f.invite} onChange={ev("invite")} autoComplete="off" /></Field>}
+          {up && !first && <Field label="Invite code" hint="From the teammate who invited you."><Input id="inv" value={f.invite} onChange={ev("invite")} autoComplete="off" className="ph-no-capture" data-ph-mask /></Field>}
         </div>
 
         {err && (
           <div className="space-y-2">
             <p role="alert" className="rounded-md bg-bad-bg px-3 py-2 text-sm text-bad">{err}</p>
-            {err === EXISTS && <Button type="button" size="sm" onClick={() => switchTo("in")}>Sign in instead</Button>}
+            {err === EXISTS && <Button type="button" size="sm" onClick={() => { track("auth_sign_in_instead_clicked"); switchTo("in"); }}>Sign in instead</Button>}
           </div>
         )}
 

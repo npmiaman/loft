@@ -50,7 +50,7 @@ def with_agent(client: Client, pid: int, fn: Callable[[Agent], object], *, headl
     that sync is done (so a multi-account rotation can stop)."""
     from ..control import SessionControl
     from ..session import track_bandwidth
-    from .attach import PigeonHost
+    from .attach import PigeonHost, job_events
 
     central = central_for(client, pid)
     interrupted = []
@@ -69,7 +69,9 @@ def with_agent(client: Client, pid: int, fn: Callable[[Agent], object], *, headl
         host.mount(ctl)
         ctl.start()
         try:
-            fn(agent)
+            with job_events(st, label, None, pid, where="unattended", is_headless=headless, has_central=True) as je:
+                fn(agent)
+                je.stopped = bool(host.should_stop())
             if host.should_stop():  # the run was told to stop (the engine turns Ctrl+C into a stop request, not an exception)
                 interrupted.append(True)
         except KeyboardInterrupt:

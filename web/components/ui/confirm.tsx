@@ -1,6 +1,7 @@
 "use client";
 import * as D from "@radix-ui/react-dialog";
 import * as React from "react";
+import { track, trackFirstAction } from "@/lib/analytics";
 import { Button } from "./button";
 
 export type ConfirmOpts = {
@@ -21,8 +22,18 @@ export const useConfirm = () => React.useContext(Ctx);
 
 export function ConfirmProvider({ children }: { children: React.ReactNode }) {
   const [cur, setCur] = React.useState<(ConfirmOpts & { done: (ok: boolean) => void }) | null>(null);
-  const confirm = React.useCallback((o: ConfirmOpts) => new Promise<boolean>((done) => setCur({ ...o, done })), []);
-  const close = (ok: boolean) => { cur?.done(ok); setCur(null); };
+  const confirm = React.useCallback((o: ConfirmOpts) => {
+    track("confirm_dialog_opened", { action: o.action, is_danger: !!o.danger });
+    return new Promise<boolean>((done) => setCur({ ...o, done }));
+  }, []);
+  const close = (ok: boolean) => {
+    if (cur) {
+      trackFirstAction(ok ? "confirm_dialog_confirmed" : "confirm_dialog_cancelled");
+      track(ok ? "confirm_dialog_confirmed" : "confirm_dialog_cancelled", { action: cur.action, is_danger: !!cur.danger });
+    }
+    cur?.done(ok);
+    setCur(null);
+  };
   return (
     <Ctx.Provider value={confirm}>
       {children}

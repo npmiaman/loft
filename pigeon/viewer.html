@@ -320,5 +320,50 @@ async function stopSession() {
 }
 connect();
 </script>
+<script>
+/* Product analytics (docs/ANALYTICS.md). The viewer streams Reddit pages, so: no session replay, and autocapture masks all element text
+   and attributes. The view token in the address never leaves (URLs lose their query string). Viewer input is counted by type only. */
+(function () {
+  const PH = { capture() {} };
+  const FORBID = /(pass|secret|token|cookie|proxy_url|proxy$|key$|apikey|api_key|auth|fingerprint|invite|passphrase|text|body|content|message$|prompt|draft|html|username|email_body)/i;
+  const allowed = k => k.startsWith("$") || /(_count|_len|_ms)$/.test(k) || /^(has_|is_)/.test(k) || k === "error_message";
+  const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch (e) { return s.split("?")[0].split("#")[0]; } };
+  const clean = v => typeof v !== "string" ? v : (/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? cleanUrl(v) : v).slice(0, 200);
+  function beforeSend(ev) {
+    try {
+      const p = ev && ev.properties;
+      if (p) for (const k of Object.keys(p)) {
+        if (!allowed(k) && FORBID.test(k)) { delete p[k]; continue; }
+        if (/url|referrer|pathname/i.test(k) && typeof p[k] === "string") p[k] = cleanUrl(p[k]);
+        else if (!k.startsWith("$")) p[k] = clean(p[k]);
+      }
+      if (ev && ev.$set) for (const k of Object.keys(ev.$set)) if (/url|referrer/i.test(k) && typeof ev.$set[k] === "string") ev.$set[k] = cleanUrl(ev.$set[k]);
+      if (ev && ev.$set_once) for (const k of Object.keys(ev.$set_once)) if (/url|referrer/i.test(k) && typeof ev.$set_once[k] === "string") ev.$set_once[k] = cleanUrl(ev.$set_once[k]);
+    } catch (e) {}
+    return ev;
+  }
+  if (!tok) return;
+  fetch("/v/" + encodeURIComponent(sid) + "/telemetry?t=" + encodeURIComponent(tok)).then(r => r.ok ? r.json() : null).then(cfg => {
+    if (!cfg || !cfg.enabled || !cfg.key) return;
+    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey getNextSurveyStep identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
+    posthog.init(cfg.key, {
+      api_host: cfg.host, person_profiles: "identified_only", autocapture: true, mask_all_text: true, mask_all_element_attributes: true,
+      capture_pageview: true, capture_pageleave: true, capture_exceptions: true, disable_session_recording: true, before_send: beforeSend,
+      bootstrap: { distinctID: cfg.distinct_id, isIdentifiedID: /^u:/.test(cfg.distinct_id || "") },
+    });
+    posthog.register(Object.assign({}, cfg.super || {}, { surface: "viewer" }));
+    if (cfg.groups && cfg.groups.team) posthog.group("team", cfg.groups.team);
+    PH.capture = (e, p) => { try { posthog.capture(e, p || {}); } catch (x) {} };
+  }).catch(() => {});
+
+  // what the person did in the stream, by type ("click", "scroll", "type"...), sent every 30 s and when the page closes
+  let counts = {}, n = 0;
+  const flush = () => { if (!n) return; const p = { input_count: n }; for (const k in counts) p["input_" + k + "_count"] = counts[k]; PH.capture("viewer_inputs", p); counts = {}; n = 0; };
+  const orig = window.send;
+  if (typeof orig === "function") window.send = function (m) { try { const k = String((m && m.t) || "other").replace(/\W/g, "").slice(0, 20); counts[k] = (counts[k] || 0) + 1; n++; } catch (e) {} return orig.apply(this, arguments); };
+  setInterval(flush, 30000);
+  addEventListener("pagehide", flush);
+})();
+</script>
 </body>
 </html>

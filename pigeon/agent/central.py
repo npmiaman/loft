@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import time
 
+from .. import analytics as an
 from ..client import Client, PigeonError
 
 
@@ -51,8 +52,10 @@ class CentralBrain:
         except PigeonError as e:
             if e.status in (409, 429):  # answers, not outages: "someone has it" / "a team limit is reached"
                 raise
+            an.track("central_unreachable", surface="agent", call=getattr(fn, "__name__", ""), error_kind=f"http_{e.status}")
             raise Unreachable(f"central brain: {e.detail}")
         except Exception as e:  # network down, server restarting...
+            an.track("central_unreachable", surface="agent", call=getattr(fn, "__name__", ""), error_kind=type(e).__name__)
             raise Unreachable(f"central brain unreachable: {e}")
 
     # ---- writes (fail closed: no claim, no action) ---------------------------------------------
@@ -61,6 +64,7 @@ class CentralBrain:
             if fields.get("body"):  # message text is sealed on this machine when the team is encrypted
                 fields["body"] = self._call(self.c.seal_text, self.tid, fields["body"])
             out = self._call(self.c.pigeon_claim, self.tid, kind=kind, target=target, profile_id=self.pid, **fields)
+            an.track("central_claimed", surface="agent", kind=kind, ok=True, profile_id=self.pid)
             return Claim(True, id=out["id"])
         except PigeonError as e:  # 409: someone has it / it's ours; 429: a team limit
             try:
@@ -68,7 +72,11 @@ class CentralBrain:
             except (ValueError, TypeError):
                 d = {}
             if e.status == 429:
-                return Claim(False, limit=d.get("limit") or {})
+                lim = d.get("limit") or {}
+                an.track("central_claimed", surface="agent", kind=kind, ok=False, error_kind="team_limit", scope=lim.get("scope"), profile_id=self.pid)
+                return Claim(False, limit=lim)
+            an.track("central_claimed", surface="agent", kind=kind, ok=False, error_kind="own_account" if d.get("own_account") else "duplicate",
+                     is_dedupe_hit=True, profile_id=self.pid)
             return Claim(False, existing=d.get("existing"), own=d.get("own_account"))
 
     def finish(self, claim: Claim, status: str, error: str = "") -> None:

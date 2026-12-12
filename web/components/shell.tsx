@@ -1,6 +1,7 @@
 "use client";
 import { ChevronsUpDown, History, Inbox, LayoutDashboard, LogOut, Menu as MenuIcon, Palette, Settings, Terminal, UserRound, Users, X } from "lucide-react";
 import * as React from "react";
+import { track, trackFirstAction } from "@/lib/analytics";
 import { api } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -31,7 +32,12 @@ export function Shell({ tab, setTab, banner, children }: { tab: Tab; setTab: (t:
   // Every page is one click from here. Overview and Activity are for owners and admins (the history is theirs to read).
   const tabs: Tab[] = ["accounts", "review", ...(canAdmin ? (["overview", "activity"] as Tab[]) : []), "team"];
   const reviewing = useReviewCount();
-  const go = (t: Tab) => { setTab(t); setOpen(false); };
+  const go = (t: Tab) => {
+    trackFirstAction(`nav_${t}`);
+    track("nav_clicked", { tab: t, source: open ? "mobile_menu" : "sidebar" });
+    setTab(t);
+    setOpen(false);
+  };
 
   const nav = (
     <nav aria-label="Pages" className="flex flex-col gap-0.5">
@@ -48,7 +54,11 @@ export function Shell({ tab, setTab, banner, children }: { tab: Tab; setTab: (t:
     </nav>
   );
   const teamPick = s.me && s.me.teams.length > 0 && <TeamSwitcher />;
-  const signOut = () => act(() => api("POST", "/logout"));
+  const signOut = () => {
+    track("account_menu_clicked", { item: "sign_out" });
+    track("auth_signout_clicked");
+    act(() => api("POST", "/logout"));
+  };
   // The account button at the bottom of the sidebar opens a small menu: Settings, Sign out.
   const who = (
     <div className="border-t border-line pt-3">
@@ -64,9 +74,9 @@ export function Shell({ tab, setTab, banner, children }: { tab: Tab; setTab: (t:
           </button>
         </MenuTrigger>
         <MenuContent side="top" align="start" className="w-56">
-          <MenuItem onSelect={() => { setTab("settings", "profile"); setOpen(false); }}><Settings className="size-4" aria-hidden /> Settings</MenuItem>
-          <MenuItem onSelect={() => { setTab("settings", "appearance"); setOpen(false); }}><Palette className="size-4" aria-hidden /> Appearance</MenuItem>
-          <MenuItem onSelect={() => { setTab("settings", "automation"); setOpen(false); }}><Terminal className="size-4" aria-hidden /> Automation API</MenuItem>
+          <MenuItem onSelect={() => { track("account_menu_clicked", { item: "settings_profile" }); setTab("settings", "profile"); setOpen(false); }}><Settings className="size-4" aria-hidden /> Settings</MenuItem>
+          <MenuItem onSelect={() => { track("account_menu_clicked", { item: "settings_appearance" }); setTab("settings", "appearance"); setOpen(false); }}><Palette className="size-4" aria-hidden /> Appearance</MenuItem>
+          <MenuItem onSelect={() => { track("account_menu_clicked", { item: "settings_automation" }); setTab("settings", "automation"); setOpen(false); }}><Terminal className="size-4" aria-hidden /> Automation API</MenuItem>
           <MenuSeparator />
           <MenuItem onSelect={signOut}><LogOut className="size-4" aria-hidden /> Sign out</MenuItem>
         </MenuContent>
@@ -81,7 +91,7 @@ export function Shell({ tab, setTab, banner, children }: { tab: Tab; setTab: (t:
         <div className="flex h-14 items-center gap-2 px-2">
           <Brand />
           <span className="min-w-0 flex-1 truncate text-sm text-mute">{LABEL[tab]}</span>
-          <IconButton icon={open ? X : MenuIcon} label={open ? "Close menu" : "Menu"} aria-expanded={open} aria-controls="mobile-menu" onClick={() => setOpen(!open)} />
+          <IconButton icon={open ? X : MenuIcon} label={open ? "Close menu" : "Menu"} aria-expanded={open} aria-controls="mobile-menu" onClick={() => { track("mobile_menu_toggled", { open: !open }); setOpen(!open); }} />
         </div>
         {open && <div id="mobile-menu" className="space-y-3 border-t border-line px-4 pb-4 pt-3">{nav}{teamPick}{who}</div>}
       </header>

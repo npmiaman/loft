@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { EMPTY_AGENT } from '../../lib/storage';
+import { scrubString } from '../../lib/telemetry-core';
+import { track } from '../../lib/telemetry';
 import { useLeads, useStore } from '../../lib/useStore';
 import ReviewTab from './tabs/ReviewTab';
 import RunTab from './tabs/RunTab';
@@ -49,8 +51,56 @@ export default function App() {
   const leads = useLeads();
   const waiting = leads.filter((l) => l.status === 'draft').length + opps.filter((o) => o.status === 'pending').length + items.filter((i) => i.status === 'pending').length;
 
+  const tabEnteredAt = useRef(Date.now());
+  const activeTabRef = useRef<TabId>(tab);
+  const waitingRef = useRef(waiting);
+  waitingRef.current = waiting;
+
+  useEffect(() => {
+    track('panel_opened', { initial_tab: activeTabRef.current, waiting_count: waitingRef.current });
+    track('panel_tab_viewed', { tab: activeTabRef.current, waiting_count: waitingRef.current });
+    const leave = () => {
+      track('panel_tab_left', { tab: activeTabRef.current, duration_ms: Math.max(0, Date.now() - tabEnteredAt.current) });
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') leave();
+      else tabEnteredAt.current = Date.now();
+    };
+    window.addEventListener('pagehide', leave);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', leave);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const el = target?.closest('button, a') as HTMLElement | null;
+      if (!el || el.closest('[data-ph-mask], .ph-no-capture')) return;
+      const rawLabel = el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || '';
+      const label = scrubString(rawLabel.replace(/\s+/g, ' ').trim()).slice(0, 60);
+      track('panel_ui_clicked', {
+        tab: activeTabRef.current,
+        tag: el.tagName.toLowerCase(),
+        role: el.getAttribute('role') || undefined,
+        label,
+      });
+    };
+    document.addEventListener('click', onClick, true);
+    return () => document.removeEventListener('click', onClick, true);
+  }, []);
+
   const setTab = (t: string) => {
     const id = (OLD[t] ?? t) as TabId;
+    const prev = activeTabRef.current;
+    if (id !== prev) {
+      track('panel_tab_left', { tab: prev, duration_ms: Math.max(0, Date.now() - tabEnteredAt.current) });
+      tabEnteredAt.current = Date.now();
+      activeTabRef.current = id;
+      track('panel_tab_viewed', { tab: id, prev_tab: prev, waiting_count: waiting });
+    }
     setTabState(id);
     try { localStorage.setItem(KEY, id); } catch { /* private window: just don't remember */ }
   };

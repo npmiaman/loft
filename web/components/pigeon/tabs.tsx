@@ -2,9 +2,9 @@
 import { Copy, ExternalLink, Play, Sparkles, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { hashValue, track } from "@/lib/analytics";
+import { api, ApiError, classifyError, friendly } from "@/lib/api";
 import type { Lead } from "@/lib/types";
-import { friendly } from "@/lib/api";
 import { modePlan, msgs, people } from "@/lib/utils";
 import { useConfirm } from "../ui/confirm";
 import { Card, EmptyState, Pill, SkeletonRows } from "../ui/bits";
@@ -46,37 +46,67 @@ export function People() {
     try { return await pg.run(fn, ok); } finally { setDoing(({ [u]: _, ...r }) => r); }
   };
   // Approve and Send always use what is on screen: an unsaved edit is approved (and so saved) with it.
-  const approve = async (u: string) => { const m = edits[u]; if (await on(u, "Approving…", () => pg.op("lead_approve", m != null ? { username: u, message: m } : { username: u }), `Approved the message to u/${u}`)) drop(u); };
+  const approve = async (l: Lead) => {
+    const u = l.username, m = edits[u];
+    const ok = await on(u, "Approving…", () => pg.op("lead_approve", m != null ? { username: u, message: m } : { username: u }), `Approved the message to u/${u}`);
+    track("lead_approved", { profile_id: pg.id, account_hash: await hashValue(u), was_edited: m != null, msg_len: (m ?? l.message ?? "").length, fit: l.fit, ok });
+    if (ok) drop(u);
+  };
   const sendNow = async (l: Lead) => {
     const u = l.username, m = edits[u];
     if (!(await confirm({ title: `Send this message to u/${u}?`, body: "It goes out now, from this account, and counts toward today's limit. It can't be unsent.", action: "Send message" }))) return;
-    await on(u, "Sending…", async () => {
+    const ok = await on(u, "Sending…", async () => {
       if (m != null || l.status === "draft") await pg.op("lead_approve", m != null ? { username: u, message: m } : { username: u });
       drop(u);
       return pg.job("send", { username: u });
     }, `Sending to u/${u}. The result shows here when it's done.`);
+    track("lead_send_clicked", { profile_id: pg.id, account_hash: await hashValue(u), was_edited: m != null, msg_len: (m ?? l.message ?? "").length, fit: l.fit, ok });
   };
+  React.useEffect(() => {
+    if (!q) return;
+    const t = setTimeout(() => {
+      track("leads_search_changed", { profile_id: pg.id, query_len: q.length, result_count: matched.length });
+    }, 400);
+    return () => clearTimeout(t);
+  }, [pg.id, q, matched.length]);
+  const emptyReason = L ? (!all.length ? "no_leads" : !matched.length ? "no_filter_match" : null) : null;
+  const prevEmpty = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (emptyReason && prevEmpty.current !== emptyReason) {
+      track("empty_state_shown", { surface: "pigeon_people", profile_id: pg.id, reason: emptyReason });
+    }
+    prevEmpty.current = emptyReason;
+  }, [emptyReason, pg.id]);
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <Input density="sm" type="search" aria-label="Search people" placeholder="Search people" value={q} onChange={(e) => { setQ(e.target.value); setLimit(PAGE); }} className="w-full sm:w-52" />
-        <Select density="sm" value={filter} onChange={(e) => { setFilter(e.target.value); setLimit(PAGE); }} className="w-44" aria-label="Filter people">
+        <Select density="sm" value={filter} onChange={(e) => { track("leads_filter_changed", { profile_id: pg.id, filter: e.target.value }); setFilter(e.target.value); setLimit(PAGE); }} className="w-44" aria-label="Filter people">
           <option value="all">Everyone</option>{Object.entries(LEAD_WORDS).map(([k, v]) => <option key={k} value={k}>{v[0].toUpperCase() + v.slice(1)}</option>)}
         </Select>
-        <Select density="sm" value={sort} onChange={(e) => setSort(e.target.value as "fit" | "newest")} className="w-36" aria-label="Sort">
+        <Select density="sm" value={sort} onChange={(e) => { track("leads_sort_changed", { profile_id: pg.id, sort: e.target.value }); setSort(e.target.value as "fit" | "newest"); }} className="w-36" aria-label="Sort">
           <option value="fit">Best match</option><option value="newest">Newest</option>
         </Select>
       </div>
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Button size="sm" onClick={() => pg.run(() => pg.op("lead_write", { all: true }))}>Write all queued</Button>
+        <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("lead_write", { all: true })); track("lead_write_all_clicked", { profile_id: pg.id, ok }); }}>Write all queued</Button>
         <Button size="sm" disabled={!drafts} onClick={async () => {
-          if (await confirm({ title: `Approve ${msgs(drafts)}?`, body: "Approved messages are sent when the agent runs in a sending mode, up to the daily limit.", action: `Approve ${drafts}` }))
-            pg.run(() => pg.op("lead_approve", { all: true }));
+          if (await confirm({ title: `Approve ${msgs(drafts)}?`, body: "Approved messages are sent when the agent runs in a sending mode, up to the daily limit.", action: `Approve ${drafts}` })) {
+            const ok = await pg.run(() => pg.op("lead_approve", { all: true }));
+            track("lead_approve_all_clicked", { profile_id: pg.id, draft_count: drafts, ok });
+          }
         }}>Approve all ({drafts})</Button>
-        <Button size="sm" onClick={async () => download("pigeon-leads.csv", (await pg.op("leads_export")).csv, "text/csv")}>Export CSV</Button>
+        <Button size="sm" onClick={async () => {
+          const r = await pg.op("leads_export");
+          download("pigeon-leads.csv", r.csv, "text/csv");
+          track("leads_export_csv_clicked", { profile_id: pg.id, lead_count: all.length });
+          track("file_downloaded", { kind: "leads_csv", profile_id: pg.id, row_count: all.length });
+        }}>Export CSV</Button>
         <Button size="sm" variant="danger" disabled={!unsent} onClick={async () => {
-          if (await confirm({ title: `Clear ${people(unsent)} not yet messaged?`, body: "People already messaged stay in the list, and the agent will never message them again.", action: "Clear unsent leads", danger: true }))
-            pg.run(() => pg.op("leads_clear", { unsent: true }));
+          if (await confirm({ title: `Clear ${people(unsent)} not yet messaged?`, body: "People already messaged stay in the list, and the agent will never message them again.", action: "Clear unsent leads", danger: true })) {
+            const ok = await pg.run(() => pg.op("leads_clear", { unsent: true }));
+            track("leads_clear_unsent_clicked", { profile_id: pg.id, unsent_count: unsent, ok });
+          }
         }}>Clear unsent leads</Button>
       </div>
       {L && all.length > 0 && <p className="mb-2 text-xs text-mute">Showing {shown.length} of {matched.length}{matched.length !== all.length ? ` (${all.length} in total)` : ""}</p>}
@@ -86,32 +116,37 @@ export function People() {
         return (
           <Card key={u} data-lead={u} aria-busy={!!busy || undefined} className="mb-2.5 p-3.5">
             <div className="flex flex-wrap items-center gap-2">
-              <a href={`https://www.reddit.com/user/${u}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-semibold">u/{u}<ExternalLink className="size-3 text-mute" aria-hidden /></a>
+              <a href={`https://www.reddit.com/user/${u}`} target="_blank" rel="noreferrer" data-ph-mask onClick={() => track("lead_profile_link_clicked", { profile_id: pg.id, fit: l.fit })} className="inline-flex items-center gap-1 font-semibold">u/{u}<ExternalLink className="size-3 text-mute" aria-hidden /></a>
               <Pill>Match {l.fit}</Pill><Pill tone={sent ? "ok" : l.status === "failed" ? "bad" : l.status === "draft" ? "warn" : undefined}>{LEAD_WORDS[l.status] || l.status}</Pill>
               {l.subreddit && <span className="text-xs text-mute">r/{l.subreddit}</span>}
             </div>
-            <p className="mt-1 text-sm text-mute">{l.reason}{l.error && <span className="text-bad"> · {friendly(l.error)}</span>}</p>
-            {(l.message || edits[u] != null) && <Textarea aria-label={`Message to u/${u}`} className="mt-2 min-h-[72px]" disabled={sent || !!busy} value={text} onChange={(e) => setEdits({ ...edits, [u]: e.target.value })} />}
+            <p className="mt-1 text-sm text-mute" data-ph-mask>{l.reason}{l.error && <span className="text-bad"> · {friendly(l.error)}</span>}</p>
+            {(l.message || edits[u] != null) && <Textarea aria-label={`Message to u/${u}`} className="mt-2 min-h-[72px] ph-no-capture" data-ph-mask disabled={sent || !!busy} value={text} onChange={(e) => setEdits({ ...edits, [u]: e.target.value })} />}
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               {busy ? <Button size="sm" loading>{busy}</Button> : <>
-                {edits[u] != null && <Button size="sm" onClick={async () => { const m = edits[u]; if (await on(u, "Saving…", () => pg.op("lead_edit", { username: u, message: m }), "Saved")) drop(u); }}>Save</Button>}
-                {(l.status === "queued" || l.status === "failed") && <Button size="sm" onClick={() => on(u, "Writing…", () => pg.op("lead_write", { username: u }))}>Write message</Button>}
-                {l.status === "draft" && <Button size="sm" variant="primary" onClick={() => approve(u)}>Approve</Button>}
+                {edits[u] != null && <Button size="sm" onClick={async () => { const m = edits[u]; const ok = await on(u, "Saving…", () => pg.op("lead_edit", { username: u, message: m }), "Saved"); track("lead_message_saved", { profile_id: pg.id, msg_len: m.length, ok }); if (ok) drop(u); }}>Save</Button>}
+                {(l.status === "queued" || l.status === "failed") && <Button size="sm" onClick={async () => { const ok = await on(u, "Writing…", () => pg.op("lead_write", { username: u })); track("lead_write_clicked", { profile_id: pg.id, status: l.status, ok }); }}>Write message</Button>}
+                {l.status === "draft" && <Button size="sm" variant="primary" onClick={() => approve(l)}>Approve</Button>}
                 {(l.status === "draft" || l.status === "ready") && <Button size="sm" disabled={pg.busy} onClick={() => sendNow(l)}>Send now</Button>}
-                {l.status === "sent" && <Button size="sm" onClick={() => on(u, "Saving…", () => pg.op("lead_replied", { username: u }), `Marked u/${u} as replied`)}>Mark replied</Button>}
-                {!sent && l.status !== "skipped" && <Button size="sm" onClick={() => on(u, "Skipping…", () => pg.op("lead_skip", { username: u }), `Skipped u/${u}`)}>Skip</Button>}
+                {l.status === "sent" && <Button size="sm" onClick={async () => { const ok = await on(u, "Saving…", () => pg.op("lead_replied", { username: u }), `Marked u/${u} as replied`); track("lead_replied_marked", { profile_id: pg.id, ok }); }}>Mark replied</Button>}
+                {!sent && l.status !== "skipped" && <Button size="sm" onClick={async () => { const ok = await on(u, "Skipping…", () => pg.op("lead_skip", { username: u }), `Skipped u/${u}`); track("lead_skipped", { profile_id: pg.id, status: l.status, ok }); }}>Skip</Button>}
               </>}
             </div>
           </Card>
         );
       })}
-      {matched.length > shown.length && <Button size="sm" className="mb-2" onClick={() => setLimit(limit + PAGE)}>Show more</Button>}
+      {matched.length > shown.length && <Button size="sm" className="mb-2" onClick={() => { track("leads_show_more_clicked", { profile_id: pg.id, new_limit: limit + PAGE, total_count: matched.length }); setLimit(limit + PAGE); }}>Show more</Button>}
       {L && !all.length && empty("No one here yet", "Press Start on the Run tab to find people, or add usernames below.")}
       {L && all.length > 0 && !matched.length && empty("No one matches", "Try another search or filter.")}
       <h4 className="mb-1 mt-6 text-sm font-semibold">Add people by username</h4>
       <p className="mb-2 text-sm text-mute">One username per line. People your team already contacted are skipped. Every message waits for your approval.</p>
-      <Textarea id="pgimp" aria-label="Usernames to add" value={paste} onChange={(e) => setPaste(e.target.value)} />
-      <Button className="mt-2" disabled={!paste.trim()} onClick={async () => { if (await pg.run(() => pg.op("leads_import", { text: paste }))) setPaste(""); }}>Import to queue</Button>
+      <Textarea id="pgimp" aria-label="Usernames to add" value={paste} onChange={(e) => setPaste(e.target.value)} className="ph-no-capture" data-ph-mask />
+      <Button className="mt-2" disabled={!paste.trim()} onClick={async () => {
+        const lineCount = paste.split("\n").filter((x) => x.trim()).length;
+        const ok = await pg.run(() => pg.op("leads_import", { text: paste }));
+        track("leads_imported", { profile_id: pg.id, line_count: lineCount, ok });
+        if (ok) setPaste("");
+      }}>Import to queue</Button>
     </div>
   );
 
@@ -123,13 +158,15 @@ export function Run() {
   const doctor = pg.st?.last?.kind === "doctor" ? pg.st.last.out : null;
   const start = async () => {
     if (mode !== "find" && !(await confirm({ title: "Start sending messages?", body: modePlan(mode, pg.st), action: "Start agent" }))) return;
-    pg.run(() => pg.job("run", { mode, minutes: parseFloat(minutes) || null }), "The agent started. It works in its own tab.");
+    const mins = parseFloat(minutes) || null;
+    const ok = await pg.run(() => pg.job("run", { mode, minutes: mins }), "The agent started. It works in its own tab.");
+    track("run_start_clicked", { profile_id: pg.id, mode, minutes: mins, ok });
   };
   return (
     <div>
       <Section title="Start the agent" hint="It works in its own tab. Your tabs are left alone. Every message waits for your approval, and sending stays within the daily limit and the team's shared history.">
         <div className="flex flex-wrap items-center gap-2">
-          <Select id="pgmode" aria-label="What should the agent do?" value={mode} onChange={(e) => setMode(e.target.value)} className="w-64">
+          <Select id="pgmode" aria-label="What should the agent do?" value={mode} onChange={(e) => { track("run_mode_changed", { profile_id: pg.id, mode: e.target.value }); setMode(e.target.value); }} className="w-64">
             {MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
           </Select>
           <Input type="number" min={1} aria-label="Minutes to run" value={minutes} onChange={(e) => setMinutes(e.target.value)} placeholder="Minutes (optional)" className="w-44" />
@@ -138,14 +175,14 @@ export function Run() {
         <p className="mt-2 text-sm text-mute">{modePlan(mode, pg.st)}</p>
       </Section>
       <Section title="Add the people on this page" hint="Adds everyone on the Reddit page you're looking at to the list.">
-        <div className="mb-3"><Checkbox checked={noScore} onChange={setNoScore} label="Skip AI scoring (adds everyone, scored or not)" /></div>
-        <Button disabled={pg.busy} onClick={() => pg.run(() => pg.job("scan", { no_score: noScore }), "Adding the people on this page…")}>Queue everyone on this page</Button>
+        <div className="mb-3"><Checkbox checked={noScore} onChange={(v) => { track("scan_no_score_toggled", { profile_id: pg.id, no_score: v }); setNoScore(v); }} label="Skip AI scoring (adds everyone, scored or not)" /></div>
+        <Button disabled={pg.busy} onClick={async () => { const ok = await pg.run(() => pg.job("scan", { no_score: noScore }), "Adding the people on this page…"); track("scan_page_clicked", { profile_id: pg.id, no_score: noScore, ok }); }}>Queue everyone on this page</Button>
       </Section>
       <Section title="Replies" hint="Look for answers to messages already sent.">
-        <Button disabled={pg.busy} onClick={() => pg.run(() => pg.job("replies"), "Checking for replies…")}>Check replies</Button>
+        <Button disabled={pg.busy} onClick={async () => { const ok = await pg.run(() => pg.job("replies"), "Checking for replies…"); track("replies_check_clicked", { profile_id: pg.id, ok }); }}>Check replies</Button>
       </Section>
       <Section title="Check that Reddit works with the agent" hint="Safe: it only looks, it sends nothing. Run it once on a new account.">
-        <Button disabled={pg.busy} onClick={() => pg.run(() => pg.job("doctor"), "Checking Reddit… The report appears here.")}>Run the check</Button>
+        <Button disabled={pg.busy} onClick={async () => { const ok = await pg.run(() => pg.job("doctor"), "Checking Reddit… The report appears here."); track("doctor_check_clicked", { profile_id: pg.id, ok }); }}>Run the check</Button>
         {doctor && <pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-hover/60 p-3 font-mono text-xs">{doctor}</pre>}
       </Section>
     </div>
@@ -158,14 +195,21 @@ export function Comments() {
   const d = useData(async (p) => ({ O: (await p.op("opps_list")).opportunities as any[], I: (await p.op("ideas_list")).ideas as any[], P: (await p.op("posts_list")).posted as any[] }));
   const { O, I, P } = d ?? { O: [], I: [], P: [] };
   const [edits, setEdits] = React.useState<Record<string, string>>({});
+  const oppsEmpty = !!d && !O.length;
+  const prevEmpty = React.useRef(false);
+  React.useEffect(() => {
+    if (oppsEmpty && !prevEmpty.current) track("empty_state_shown", { surface: "pigeon_comments", profile_id: pg.id, reason: "no_opps" });
+    prevEmpty.current = oppsEmpty;
+  }, [oppsEmpty, pg.id]);
   const post = async (o: any) => {
     const draft = edits[o.id] ?? o.draft;
     if (!(await confirm({ title: `Post this comment in r/${o.subreddit}?`, body: `It goes up now, from this account, on “${o.title}”.`, action: "Post comment" }))) return;
-    await pg.run(async () => {
+    const ok = await pg.run(async () => {
       if (draft !== o.draft) await pg.op("opp_edit", { id: o.id, draft });
       setEdits(({ [o.id]: _, ...r }) => r);
       return pg.job("post", { id: o.id });
     }, "Posting…");
+    track("comment_approved_and_posted", { profile_id: pg.id, subreddit: o.subreddit, was_edited: draft !== o.draft, comment_len: draft.length, ok });
   };
   return (
     <div>
@@ -173,29 +217,29 @@ export function Comments() {
       {O.map((o) => (
         <Card key={o.id} className="mb-2.5 p-3.5">
           <div className="flex flex-wrap items-center gap-2"><b>r/{o.subreddit}</b><span>{o.title}</span><Pill>{o.status}</Pill>
-            <a className="inline-flex items-center gap-1 text-xs" href={o.post_url} target="_blank" rel="noreferrer">Thread <ExternalLink className="size-3" /></a></div>
+            <a className="inline-flex items-center gap-1 text-xs" href={o.post_url} target="_blank" rel="noreferrer" onClick={() => track("comment_thread_clicked", { profile_id: pg.id, subreddit: o.subreddit })}>Thread <ExternalLink className="size-3" /></a></div>
           <p className="mt-1 text-sm text-mute">{o.why}</p>
           {o.status === "pending"
-            ? <Textarea aria-label={`Comment for r/${o.subreddit}`} className="mt-2 min-h-[72px]" value={edits[o.id] ?? o.draft} onChange={(e) => setEdits({ ...edits, [o.id]: e.target.value })} />
-            : <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-line bg-hover/60 p-3 font-mono text-xs">{o.draft}</pre>}
+            ? <Textarea aria-label={`Comment for r/${o.subreddit}`} className="mt-2 min-h-[72px] ph-no-capture" data-ph-mask value={edits[o.id] ?? o.draft} onChange={(e) => setEdits({ ...edits, [o.id]: e.target.value })} />
+            : <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-line bg-hover/60 p-3 font-mono text-xs ph-no-capture" data-ph-mask>{o.draft}</pre>}
           {o.status === "pending" && <div className="mt-2.5 flex gap-2">
             <Button size="sm" variant="primary" disabled={pg.busy || !(edits[o.id] ?? o.draft).trim()} onClick={() => post(o)}>Approve &amp; post</Button>
-            <Button size="sm" onClick={() => pg.run(() => pg.op("opp_skip", { id: o.id }))}>Skip</Button></div>}
+            <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("opp_skip", { id: o.id })); track("comment_skipped", { profile_id: pg.id, subreddit: o.subreddit, ok }); }}>Skip</Button></div>}
         </Card>
       ))}
       {!O.length && empty("No comment drafts yet", "They're drafted while the agent looks through your subreddits.")}
       <h4 className="mb-2 mt-6 text-sm font-semibold">Post ideas</h4>
-      <Button size="sm" onClick={() => pg.run(() => pg.op("ideas_generate"), "Writing 5 post ideas…")}>Generate 5 post ideas</Button>
+      <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("ideas_generate"), "Writing 5 post ideas…"); track("post_ideas_generate_clicked", { profile_id: pg.id, ok }); }}>Generate 5 post ideas</Button>
       {I.map((i) => (
         <Card key={i.id} className="my-2.5 p-3.5">
           <div><b>r/{i.subreddit}</b>: {i.title}</div>
-          <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-line bg-hover/60 p-3 font-mono text-xs">{i.body}</pre>
+          <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-line bg-hover/60 p-3 font-mono text-xs ph-no-capture" data-ph-mask>{i.body}</pre>
           <p className="mt-1 text-xs text-mute">{i.angle}</p>
           <div className="mt-2.5 flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => { navigator.clipboard.writeText(`${i.title}\n\n${i.body}`); toast.success("Copied"); }}><Copy aria-hidden /> Copy</Button>
-            <a className={buttonStyles({ size: "sm" })} href={`https://www.reddit.com/r/${i.subreddit}/submit`} target="_blank" rel="noreferrer">Open submit page <ExternalLink aria-hidden /></a>
-            <Button size="sm" variant="primary" disabled={pg.busy} onClick={async () => { if (await confirm({ title: `Post “${i.title}” to r/${i.subreddit}?`, body: "It goes up now, from this account.", action: "Post now" })) pg.run(() => pg.job("submit", { id: i.id }), "Posting…"); }}>Submit now</Button>
-            <Button size="sm" onClick={() => pg.run(() => pg.op("idea_posted", { id: i.id }))}>I posted it myself</Button>
+            <Button size="sm" onClick={() => { navigator.clipboard.writeText(`${i.title}\n\n${i.body}`); toast.success("Copied"); track("copy_clicked", { kind: "post_idea", profile_id: pg.id }); track("post_idea_copied", { profile_id: pg.id, subreddit: i.subreddit, title_len: i.title.length, body_len: i.body.length }); }}><Copy aria-hidden /> Copy</Button>
+            <a className={buttonStyles({ size: "sm" })} href={`https://www.reddit.com/r/${i.subreddit}/submit`} target="_blank" rel="noreferrer" onClick={() => track("post_idea_open_submit_clicked", { profile_id: pg.id, subreddit: i.subreddit })}>Open submit page <ExternalLink aria-hidden /></a>
+            <Button size="sm" variant="primary" disabled={pg.busy} onClick={async () => { if (await confirm({ title: `Post “${i.title}” to r/${i.subreddit}?`, body: "It goes up now, from this account.", action: "Post now" })) { const ok = await pg.run(() => pg.job("submit", { id: i.id }), "Posting…"); track("post_idea_submitted", { profile_id: pg.id, subreddit: i.subreddit, ok }); } }}>Submit now</Button>
+            <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("idea_posted", { id: i.id })); track("post_idea_marked_posted", { profile_id: pg.id, subreddit: i.subreddit, ok }); }}>I posted it myself</Button>
           </div>
         </Card>
       ))}
@@ -214,7 +258,10 @@ export function Messages() {
   const show = (r: { variants?: number; previews?: string[] }) => { if (r?.previews) setPrev({ n: r.variants ?? r.previews.length, list: r.previews }); return r; };
   const s = d?.s ?? {}, tpl = d?.tpl ?? {};
   const text = body ?? tpl.template ?? "";
-  const setting = (pairs: Record<string, unknown>) => pg.run(() => pg.op("settings_set", { pairs }), "");
+  const setting = async (pairs: Record<string, unknown>) => {
+    const ok = await pg.run(() => pg.op("settings_set", { pairs }), "");
+    track("dm_mode_changed", { profile_id: pg.id, dm_mode: pairs.dm_mode, ok });
+  };
   return (
     <div>
       <Section title="Who writes the messages" hint="Every message waits for your approval before it is sent, whoever wrote it.">
@@ -224,16 +271,16 @@ export function Messages() {
         </div>
       </Section>
       <Section title="Template" hint="Write {Hey|Hi|Hello} to pick one at random. Variables: {name}, {subreddit}, {topic}.">
-        <Textarea id="pgtpl" className="min-h-28" value={text} onChange={(e) => setBody(e.target.value)} />
+        <Textarea id="pgtpl" className="min-h-28 ph-no-capture" data-ph-mask value={text} onChange={(e) => setBody(e.target.value)} />
         <div className="mt-2.5 flex flex-wrap items-center gap-2">
-          <Button variant="primary" disabled={body == null} onClick={async () => { if (await pg.run(() => pg.op("template_set", { body: text }), "Template saved")) setBody(null); }}>Save</Button>
-          <Select aria-label="How many variations" value={intensity} onChange={(e) => setIntensity(e.target.value)} className="w-28"><option value="light">Light</option><option value="medium">Medium</option><option value="heavy">Heavy</option></Select>
-          <Button onClick={() => pg.run(() => pg.op("template_spin", { intensity }).then(show), "Added variations to the template")}><Sparkles aria-hidden /> Add variations with AI</Button>
-          <Button onClick={() => pg.run(() => pg.op("template_preview", { n: 4 }).then(show), "")}>Preview variations</Button>
-          {tpl.undo && <Button onClick={() => pg.run(() => pg.op("template_undo"), "Template restored")}>Undo AI variations</Button>}
+          <Button variant="primary" disabled={body == null} onClick={async () => { const ok = await pg.run(() => pg.op("template_set", { body: text }), "Template saved"); track("template_saved", { profile_id: pg.id, template_len: text.length, ok }); if (ok) setBody(null); }}>Save</Button>
+          <Select aria-label="How many variations" value={intensity} onChange={(e) => { track("template_spin_intensity_changed", { profile_id: pg.id, intensity: e.target.value }); setIntensity(e.target.value); }} className="w-28"><option value="light">Light</option><option value="medium">Medium</option><option value="heavy">Heavy</option></Select>
+          <Button onClick={async () => { let variantCount = 0; const ok = await pg.run(async () => { const r = show(await pg.op("template_spin", { intensity })); variantCount = r?.variants ?? r?.previews?.length ?? 0; return r; }, "Added variations to the template"); track("template_spin_clicked", { profile_id: pg.id, intensity, ok, variant_count: variantCount }); }}><Sparkles aria-hidden /> Add variations with AI</Button>
+          <Button onClick={async () => { let variantCount = 0; const ok = await pg.run(async () => { const r = show(await pg.op("template_preview", { n: 4 })); variantCount = r?.variants ?? r?.previews?.length ?? 0; return r; }, ""); track("template_preview_clicked", { profile_id: pg.id, ok, variant_count: variantCount }); }}>Preview variations</Button>
+          {tpl.undo && <Button onClick={async () => { const ok = await pg.run(() => pg.op("template_undo"), "Template restored"); track("template_undo_clicked", { profile_id: pg.id, ok }); }}>Undo AI variations</Button>}
         </div>
         {prev && (
-          <div className="mt-3 rounded-lg border border-line bg-hover/60 p-3 text-sm">
+          <div className="mt-3 rounded-lg border border-line bg-hover/60 p-3 text-sm ph-no-capture" data-ph-mask>
             <div className="mb-1.5 font-medium">{prev.n.toLocaleString()} possible versions. A few examples:</div>
             <ul className="list-disc space-y-1 pl-5">{prev.list.map((x, i) => <li key={i}>{x}</li>)}</ul>
           </div>
@@ -249,12 +296,18 @@ export function Product() {
   const d = useData(async (p) => ({ product: (await p.op("product_show")).product, subs: (await p.op("subs_edit")).subreddits as any[] }));
   const product = d?.product, subs = d?.subs ?? [];
   const [url, setUrl] = React.useState<string | null>(null); const [add, setAdd] = React.useState("");
+  const subsEmpty = !!d && !subs.length;
+  const prevEmpty = React.useRef(false);
+  React.useEffect(() => {
+    if (subsEmpty && !prevEmpty.current) track("empty_state_shown", { surface: "pigeon_subreddits", profile_id: pg.id, reason: "no_subreddits" });
+    prevEmpty.current = subsEmpty;
+  }, [subsEmpty, pg.id]);
   return (
     <div>
       <Section title="What are you promoting?" hint="The agent reads your site to learn who to look for.">
         <div className="flex gap-2">
           <Input value={url ?? product?.url ?? ""} onChange={(e) => setUrl(e.target.value)} placeholder="https://your-product.com" />
-          <Button variant="primary" disabled={pg.busy} onClick={() => pg.run(() => pg.job("setup", { url: url ?? product?.url ?? "" }), "Reading your site and finding subreddits. This takes a minute or two.")}>{product ? "Re-analyze" : "Analyze my product"}</Button>
+          <Button variant="primary" disabled={pg.busy} onClick={async () => { const targetUrl = url ?? product?.url ?? ""; const ok = await pg.run(() => pg.job("setup", { url: targetUrl }), "Reading your site and finding subreddits. This takes a minute or two."); track("product_analyze_clicked", { profile_id: pg.id, is_reanalyze: !!product, has_url: !!targetUrl.trim(), ok }); }}>{product ? "Re-analyze" : "Analyze my product"}</Button>
         </div>
         {product && (
           <div className="mt-3 rounded-lg border border-line bg-hover/50 p-3 text-sm">
@@ -264,17 +317,17 @@ export function Product() {
       </Section>
       <Section title="Subreddits">
         <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Button size="sm" disabled={pg.busy || !product} onClick={() => pg.run(() => pg.job("discover"), "Finding subreddits…")}>Re-run discovery</Button>
+          <Button size="sm" disabled={pg.busy || !product} onClick={async () => { const ok = await pg.run(() => pg.job("discover"), "Finding subreddits…"); track("discovery_rerun_clicked", { profile_id: pg.id, ok }); }}>Re-run discovery</Button>
           <Input density="sm" aria-label="Add a subreddit" value={add} onChange={(e) => setAdd(e.target.value)} placeholder="r/name" className="w-44" />
-          <Button size="sm" disabled={!add.trim()} onClick={async () => { await pg.run(() => pg.op("subs_edit", { add: [add] }), ""); setAdd(""); }}>Add</Button>
+          <Button size="sm" disabled={!add.trim()} onClick={async () => { const len = add.trim().length; const ok = await pg.run(() => pg.op("subs_edit", { add: [add] }), ""); track("subreddit_added", { profile_id: pg.id, subreddit_len: len, ok }); setAdd(""); }}>Add</Button>
         </div>
         <div className="divide-y divide-line rounded-lg border border-line">
           {subs.map((x) => (
             <div key={x.name} className="flex items-center gap-3 px-3 py-2 text-sm">
-              <Switch aria-label={`Use r/${x.name}`} checked={!!x.enabled} onChange={(v) => pg.run(() => pg.op("subs_edit", { [v ? "enable" : "disable"]: [x.name] }), "")} />
+              <Switch aria-label={`Use r/${x.name}`} checked={!!x.enabled} onChange={async (v) => { const ok = await pg.run(() => pg.op("subs_edit", { [v ? "enable" : "disable"]: [x.name] }), ""); track("subreddit_toggled", { profile_id: pg.id, subreddit: x.name, enabled: v, ok }); }} />
               <b className="w-40 truncate">r/{x.name}</b><span className="text-mute">Score {x.score}</span><span className="text-mute">Rules risk: {x.rules_risk}</span>
               <span className="min-w-0 flex-1 truncate text-mute">{x.reason}</span>
-              <IconButton size="sm" icon={X} label={`Remove r/${x.name}`} className="hover:text-bad" onClick={() => pg.run(() => pg.op("subs_edit", { remove: [x.name] }), "")} />
+              <IconButton size="sm" icon={X} label={`Remove r/${x.name}`} className="hover:text-bad" onClick={async () => { const ok = await pg.run(() => pg.op("subs_edit", { remove: [x.name] }), ""); track("subreddit_removed", { profile_id: pg.id, subreddit: x.name, ok }); }} />
             </div>
           ))}
           {!subs.length && empty("No subreddits yet", "Analyze your product to find some, or add one above.")}
@@ -294,21 +347,37 @@ export function AiKey() {
   React.useEffect(() => { load(); }, [load]);
   const save = async () => {
     setErr(""); setBusy(true);
-    try { await api("POST", "/pigeon/key", { key: val.trim() }); setVal(""); toast.success("AI key saved on this computer"); await load(); }
-    catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    const t0 = performance.now();
+    try {
+      await api("POST", "/pigeon/key", { key: val.trim() });
+      setVal("");
+      toast.success("AI key saved on this computer");
+      track("toast_shown", { toast_type: "success", toast_id: "ai_key_saved" });
+      track("ai_key_saved", { ok: true, duration_ms: Math.round(performance.now() - t0) });
+      await load();
+    }
+    catch (e) {
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      setErr(msg);
+      track("ai_key_saved", { ok: false, duration_ms: Math.round(performance.now() - t0), error_kind: classifyError(msg, status) });
+    } finally { setBusy(false); }
   };
   return (
     <Section title="AI key" hint="The agent uses DeepSeek to score people and write drafts. The key stays on this computer and is never synced to the team.">
       <form className="flex flex-wrap items-start gap-2" onSubmit={(e) => { e.preventDefault(); save(); }}>
         <div className="min-w-64 flex-1">
           <Input id="ai_key" type="password" autoComplete="off" spellCheck={false} value={val} onChange={(e) => setVal(e.target.value)}
+            className="ph-no-capture" data-ph-mask
             placeholder={k?.set ? `Saved key ending ${k.hint.replace("…", "")}. Paste a new one to replace it.` : "Paste your DeepSeek API key"} aria-invalid={!!err} aria-describedby="ai_key_msg" />
           <p id="ai_key_msg" className={`mt-1.5 text-xs ${err ? "text-bad" : "text-mute"}`}>{err || (k == null ? "Checking…" : k.set ? `A key is saved (${k.hint}).` : "No key saved yet.")}</p>
         </div>
         <Button type="submit" variant="primary" loading={busy} disabled={!val.trim()}>Save key</Button>
         {k?.set && <Button type="button" variant="danger" onClick={async () => {
-          if (await confirm({ title: "Remove the AI key from this computer?", body: "The agent can't find people or write drafts until a key is added again.", action: "Remove key", danger: true }))
-            pg.run(async () => { await api("DELETE", "/pigeon/key"); await load(); }, "AI key removed");
+          if (await confirm({ title: "Remove the AI key from this computer?", body: "The agent can't find people or write drafts until a key is added again.", action: "Remove key", danger: true })) {
+            const ok = await pg.run(async () => { await api("DELETE", "/pigeon/key"); await load(); }, "AI key removed");
+            track("ai_key_removed", { ok });
+          }
         }}>Remove</Button>}
       </form>
     </Section>
@@ -366,6 +435,8 @@ function problem(d: Def, v: unknown, all: Record<string, any>): string {
   return "";
 }
 
+const SENSITIVE_SETTINGS = new Set(["my_username", "ai_guidance"]);
+
 function AgentSettings() {
   const pg = usePg();
   const s = useData(async (p) => (await p.op("settings_set")).settings as Record<string, any>);
@@ -376,7 +447,17 @@ function AgentSettings() {
   React.useEffect(() => () => pg.setDirty(false), [pg]);
   if (!s) return <SkeletonRows n={6} />;
   const all = { ...s, ...draft };
-  const set = (k: string, x: unknown) => setDraft((d) => ({ ...d, [k]: x }));
+  const set = (k: string, x: unknown, immediate = false) => {
+    if (immediate) {
+      track("agent_setting_edited", {
+        profile_id: pg.id,
+        setting: k,
+        value: SENSITIVE_SETTINGS.has(k) ? undefined : x,
+        value_len: typeof x === "string" ? x.length : undefined,
+      });
+    }
+    setDraft((d) => ({ ...d, [k]: x }));
+  };
   const defs = GROUPS.flatMap(([, , ds]) => ds).filter((d) => d.k in s);
   const errs = Object.fromEntries(defs.map((d) => [d.k, problem(d, all[d.k], all)]).filter(([, e]) => e));
   const save = async () => {
@@ -388,18 +469,24 @@ function AgentSettings() {
     }
     setBusy(true);
     // the edits are cleared (and the drawer told) as soon as the server accepts them, before the toast shows
-    await pg.run(async () => { const r = await pg.op("settings_set", { pairs }); setDraft({}); pg.setDirty(false); return r; }, "Settings saved");
+    const changed = Object.keys(pairs);
+    const ok = await pg.run(async () => { const r = await pg.op("settings_set", { pairs }); setDraft({}); pg.setDirty(false); return r; }, "Settings saved");
+    track("agent_settings_saved", { profile_id: pg.id, changed_settings: changed, changed_count: changed.length, ok });
     setBusy(false);
   };
   const control = (d: Def) => {
     const id = `set_${d.k}`, v = all[d.k], err = errs[d.k];
-    const common = { id, "data-k": d.k, "aria-invalid": !!err || undefined, "aria-describedby": err || d.hint ? `${id}_msg` : undefined };
+    const sensitive = SENSITIVE_SETTINGS.has(d.k);
+    const common = {
+      id, "data-k": d.k, "aria-invalid": !!err || undefined, "aria-describedby": err || d.hint ? `${id}_msg` : undefined,
+      ...(sensitive ? { "data-ph-mask": "" } : {}),
+    };
     switch (d.kind) {
-      case "bool": return <Switch id={id} aria-label={d.label} checked={!!v} onChange={(x) => set(d.k, x)} />;
-      case "hour": return <Select {...common} value={String(v)} onChange={(e) => set(d.k, e.target.value)} className="w-32">{Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{hourLabel(h)}</option>)}</Select>;
-      case "select": return <Select {...common} value={String(v)} onChange={(e) => set(d.k, e.target.value)} className="w-56">{d.options!.map(([o, t]) => <option key={o} value={o}>{t}</option>)}</Select>;
-      case "long": return <Textarea {...common} value={String(v ?? "")} onChange={(e) => set(d.k, e.target.value)} className="min-h-20" />;
-      case "text": return <Input {...common} value={String(v ?? "")} onChange={(e) => set(d.k, e.target.value)} />;
+      case "bool": return <Switch id={id} aria-label={d.label} checked={!!v} onChange={(x) => set(d.k, x, true)} />;
+      case "hour": return <Select {...common} value={String(v)} onChange={(e) => set(d.k, e.target.value, true)} className="w-32">{Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{hourLabel(h)}</option>)}</Select>;
+      case "select": return <Select {...common} value={String(v)} onChange={(e) => set(d.k, e.target.value, true)} className="w-56">{d.options!.map(([o, t]) => <option key={o} value={o}>{t}</option>)}</Select>;
+      case "long": return <Textarea {...common} value={String(v ?? "")} onChange={(e) => set(d.k, e.target.value)} className={sensitive ? "min-h-20 ph-no-capture" : "min-h-20"} />;
+      case "text": return <Input {...common} value={String(v ?? "")} onChange={(e) => set(d.k, e.target.value)} className={sensitive ? "ph-no-capture" : undefined} />;
       default: return <Input {...common} type="number" inputMode={d.kind === "int" ? "numeric" : "decimal"} min={d.min} max={d.max} step={d.step ?? 1} value={String(v ?? "")} onChange={(e) => set(d.k, e.target.value)} className="w-32" />;
     }
   };
@@ -421,7 +508,7 @@ function AgentSettings() {
                   </div>
                 </div>
               ))}
-              {title === "Limits" && <Button type="button" size="sm" onClick={() => pg.run(() => pg.op("settings_set", { restart_warmup: true }), "Warm-up restarted from today")}>Restart warm-up from today</Button>}
+              {title === "Limits" && <Button type="button" size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("settings_set", { restart_warmup: true }), "Warm-up restarted from today"); track("agent_warmup_restarted", { profile_id: pg.id, ok }); }}>Restart warm-up from today</Button>}
             </div>
           </Card>
         );
@@ -431,7 +518,7 @@ function AgentSettings() {
       )}
       <div className="sticky bottom-0 -mx-1 flex flex-wrap items-center gap-2 bg-card/95 px-1 py-3">
         <Button type="submit" variant="primary" loading={busy} disabled={!dirty || !!Object.keys(errs).length}>Save settings</Button>
-        {dirty && <Button type="button" variant="ghost" onClick={() => setDraft({})}>Discard changes</Button>}
+        {dirty && <Button type="button" variant="ghost" onClick={() => { track("agent_settings_discarded", { profile_id: pg.id, discarded_count: Object.keys(draft).length }); setDraft({}); }}>Discard changes</Button>}
         <span className="text-sm text-mute">{Object.keys(errs).length ? "Fix the fields marked in red." : dirty ? "You have unsaved changes." : ""}</span>
       </div>
     </form>
@@ -447,19 +534,19 @@ export function TeamActivity() {
   return (
     <div>
       <div className="mb-3 flex flex-wrap gap-2">
-        <Button size="sm" onClick={() => pg.run(() => pg.op("brain_backfill"))}>Record this account's past DMs &amp; comments</Button>
-        <Button size="sm" onClick={() => pg.run(() => pg.op("team_pull", { force: true }))}>Pull team setup</Button>
-        <Button size="sm" onClick={async () => { if (await confirm({ title: "Share this account's setup with the team?", body: "The product, subreddits, template and shared settings replace the team's. Other accounts adopt them next time they run.", action: "Publish setup" })) pg.run(() => pg.op("team_publish")); }}>Publish this account&apos;s setup to the team</Button>
+        <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("brain_backfill")); track("team_memory_backfill_clicked", { profile_id: pg.id, ok }); }}>Record this account's past DMs &amp; comments</Button>
+        <Button size="sm" onClick={async () => { const ok = await pg.run(() => pg.op("team_pull", { force: true })); track("team_setup_pulled", { profile_id: pg.id, ok }); }}>Pull team setup</Button>
+        <Button size="sm" onClick={async () => { if (await confirm({ title: "Share this account's setup with the team?", body: "The product, subreddits, template and shared settings replace the team's. Other accounts adopt them next time they run.", action: "Publish setup" })) { const ok = await pg.run(() => pg.op("team_publish")); track("team_setup_published", { profile_id: pg.id, ok }); } }}>Publish this account&apos;s setup to the team</Button>
       </div>
       <p className="mb-3 text-sm text-mute">Team setup version {b.team_setup.version}{b.team_setup.product ? ` · ${b.team_setup.product}` : ""} · {b.team_setup.subreddits} subreddits · Limits: {Object.entries(b.team_setup.limits || {}).map(([a, x]) => `${LIMIT_WORDS[a] ?? a} ${x}`).join(", ") || "none"}</p>
-      <p className="mb-3 text-sm"><b>Our accounts:</b> {b.accounts.map((a: any) => `u/${a.username} (${a.profile || "#" + a.profile_id})`).join(" · ") || <span className="text-mute">none registered yet</span>}</p>
+      <p className="mb-3 text-sm"><b>Our accounts:</b> {b.accounts.map((a: any) => <span key={a.username} data-ph-mask>{`u/${a.username} (${a.profile || "#" + a.profile_id})`}</span>).reduce((acc: React.ReactNode[], el: React.ReactNode, idx: number) => idx ? [...acc, " · ", el] : [el], []) || <span className="text-mute">none registered yet</span>}</p>
       <Section title={`Team memory · last ${b.summary.days} days, every account`} hint={`${k.dm || 0} DMs · ${k.reply || 0} replies · ${k.comment || 0} comments · ${k.post || 0} posts · ${k.upvote || 0} upvotes${b.summary.stuck_claims ? ` · ${b.summary.stuck_claims} stuck claim(s)` : ""}`}>
         <Table cols={["Subreddit", N("DMs"), N("Replies"), N("Comments"), N("Posts"), N("Upvotes"), "Last"]} rows={b.summary.by_subreddit.map((r: any) => [`r/${r.subreddit}`, r.dms, r.replies, r.comments, r.posts, r.upvotes, <When key="w" t={r.last_at} />])} />
         <div className="h-3" />
         <Table cols={["Account", N("DMs"), N("Replies"), N("Comments"), N("Posts"), N("Upvotes")]} rows={b.summary.by_profile.map((r: any) => [r.profile || "-", r.dms, r.replies, r.comments, r.posts, r.upvotes])} />
       </Section>
       <h4 className="mb-2 mt-5 text-sm font-semibold">Recent</h4>
-      <Table cols={["When", "What", "Status", "Account", "Where", "Who"]} rows={b.events.map((e: any) => [<When key="w" t={e.at} />, KIND_WORDS[e.kind] ?? e.kind, e.status, e.profile || "-", e.subreddit ? `r/${e.subreddit}` : "", e.target ? `u/${e.target}` : ""])} />
+      <Table cols={["When", "What", "Status", "Account", "Where", "Who"]} rows={b.events.map((e: any) => [<When key="w" t={e.at} />, KIND_WORDS[e.kind] ?? e.kind, e.status, e.profile || "-", e.subreddit ? `r/${e.subreddit}` : "", e.target ? <span key="t" data-ph-mask>{`u/${e.target}`}</span> : ""])} />
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { setupSteps } from '../../../lib/panel';
 import { dmBlock, dmCap, startSummary } from '../../../lib/safety';
 import { DEFAULT_SETTINGS, EMPTY_AGENT, EMPTY_WARMUP } from '../../../lib/storage';
+import { classifyError, track } from '../../../lib/telemetry';
 import { useLeads, useStore } from '../../../lib/useStore';
 import type { Daily, RunMode } from '../../../lib/types';
 import { Notice, send, today } from '../ui';
@@ -47,18 +48,39 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
 
   const start = async () => {
     setMsg(null);
+    track('agent_start_clicked', { mode, has_blocker: !!needs, blocker_id: needs?.id });
     const r = await send({ type: 'agent:start', mode });
-    if (!r.ok) setMsg({ kind: 'error', text: r.error ?? 'Could not start', at: 'run' });
+    if (!r.ok) {
+      setMsg({ kind: 'error', text: r.error ?? 'Could not start', at: 'run' });
+      track('agent_start_failed', { mode, ...classifyError(r.error ?? 'Could not start') });
+    }
   };
   const scan = async () => {
+    const started = Date.now();
+    track('page_scan_clicked', { skip_scoring: skip });
     setMsg({ kind: 'info', text: 'Scanning the active Reddit tab…', at: 'page' });
     const r = await send<{ added: number }>({ type: 'page:scan', skipScoring: skip });
     setMsg(r.ok ? { kind: 'success', text: `Queued ${r.added} people from this page. Their messages wait for your approval.`, at: 'page' } : { kind: 'error', text: r.error ?? 'Scan failed', at: 'page' });
+    track('page_scan_finished', {
+      ok: r.ok,
+      skip_scoring: skip,
+      added_count: r.ok ? r.added : 0,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Scan failed')),
+    });
   };
   const replies = async () => {
+    const started = Date.now();
+    track('replies_check_clicked');
     setMsg({ kind: 'info', text: 'Checking chats…', at: 'page' });
     const r = await send<{ replies: number }>({ type: 'replies:check' });
     setMsg(r.ok ? { kind: 'success', text: `${r.replies} new repl${r.replies === 1 ? 'y' : 'ies'} found.`, at: 'page' } : { kind: 'error', text: r.error ?? 'Failed', at: 'page' });
+    track('replies_check_finished', {
+      ok: r.ok,
+      replies_count: r.ok ? r.replies : 0,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Failed')),
+    });
   };
 
   return (
@@ -66,7 +88,7 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
       {block && (block.kind === 'paused' || block.kind === 'plan') && (
         <div className={`banner ${block.kind}`} role="status">
           <span className="grow">{block.text}</span>
-          {block.canResume && <button className="btn sm" onClick={() => send({ type: 'dm:resume' })}>Resume now</button>}
+          {block.canResume && <button className="btn sm" onClick={() => { track('dm_pause_resumed'); send({ type: 'dm:resume' }); }}>Resume now</button>}
           {block.kind === 'plan' && <button className="btn sm" onClick={() => goto('warmup')}>Open plan</button>}
         </div>
       )}
@@ -77,7 +99,7 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
         <h3>Run the agent</h3>
         <div className="seg mb-8">
           {([['full', 'Autopilot'], ['read', 'Read & reply'], ['find', 'Find leads'], ['dm', 'Send DMs'], ['warmup', 'Warm-up plan']] as [RunMode, string][]).map(([m, l]) => (
-            <button key={m} className={mode === m ? 'on' : ''} aria-pressed={mode === m} onClick={() => setMode(m)}>{l}</button>
+            <button key={m} className={mode === m ? 'on' : ''} aria-pressed={mode === m} onClick={() => { setMode(m); track('agent_mode_selected', { mode: m }); }}>{l}</button>
           ))}
         </div>
         <div className="mut small mb-8">
@@ -91,13 +113,13 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
           {!agent.running ? (
             <button className="btn pri grow" disabled={!!needs} onClick={start}>Start</button>
           ) : (
-            <button className="btn danger solid grow" onClick={() => send({ type: 'agent:stop' })}>Stop</button>
+            <button className="btn danger solid grow" onClick={() => { track('agent_stop_clicked', { mode: agent.mode, phase: agent.phase }); send({ type: 'agent:stop' }); }}>Stop</button>
           )}
         </div>
         {!agent.running && needs && (
           <div className="notice warn start-needs">
             <span className="grow">Start needs: {needs.label}</span>
-            <button className="btn sm" onClick={() => goto(fixTab(needs.id))}>Fix</button>
+            <button className="btn sm" onClick={() => { const t = fixTab(needs.id); track('agent_fix_blocker_clicked', { blocker_id: needs.id, target_tab: t }); goto(t); }}>Fix</button>
           </div>
         )}
         {!agent.running && !needs && <div className="small run-summary mt-8">{startSummary(mode, { cap: cap.cap, sent: sentToday, ready, block })}</div>}
@@ -136,7 +158,7 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
         <h3>Page DMer</h3>
         <div className="mut small mb-8">Open any subreddit, post or search page in your browser, then queue everyone on it. Also available by right-clicking the page. Every message waits for your approval.</div>
         <label className="toggle small">
-          <input type="checkbox" checked={skip} onChange={(e) => setSkip(e.target.checked)} /> <span>Skip AI scoring (queue everyone)</span>
+          <input type="checkbox" checked={skip} onChange={(e) => { setSkip(e.target.checked); track('setting_changed', { setting: 'pageScanSkipScoring', value: e.target.checked }); }} /> <span>Skip AI scoring (queue everyone)</span>
         </label>
         <div className="row">
           <button className="btn pri" onClick={scan}>Queue everyone on this page</button>

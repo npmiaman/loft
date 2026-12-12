@@ -65,6 +65,7 @@ class State:
         self.daily = d.get("daily") or dict(date=_today(), count=0, posts=0, bytes=0, next_dm_at=0.0, paused_until=0.0)
         self.stats = d.get("stats") or dict(scanned=0, leads=0, upvotes=0, dms=0, errors=0, posts=0)
         self.logs: list[dict] = d.get("log", [])
+        self.metrics: dict[str, int] = {}  # analytics counters for this process (not saved): jobs report what changed while they ran
         # everyone this account ever messaged (lower-cased username -> when). Clearing leads never removes anyone from it,
         # so the agent can't queue or message the same person twice even after the list is wiped.
         self.contacted: dict[str, float] = d.get("contacted", {})
@@ -106,7 +107,13 @@ class State:
 
     def bump(self, k: str, n: int = 1) -> None:
         self.stats[k] += n
+        self.count(k, n)
         self.save()
+
+    def count(self, k: str, n: int = 1) -> None:
+        """Analytics only: count an outcome (posts read, leads found, ...) without touching the saved stats."""
+        if n:
+            self.metrics[k] = self.metrics.get(k, 0) + int(n)
 
     # ---- daily -------------------------------------------------------------------------------
     def get_daily(self) -> dict:

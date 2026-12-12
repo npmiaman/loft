@@ -63,6 +63,11 @@ def _host_allowed(host_hdr: str, allowed: list[str] | None) -> bool:
     return h in allowed or f"{bare}:*" in allowed or bare in allowed
 
 
+def _track(event: str, **props) -> None:
+    from . import analytics
+    analytics.track(event, **props)
+
+
 class BearerAuth:
     """Pure ASGI middleware (so streaming responses aren't buffered): every request but /health needs `Authorization: Bearer <token>`."""
 
@@ -81,6 +86,7 @@ class BearerAuth:
             if (self.relay is None or scope.get("path") != "/ws/node"
                     or not _host_allowed(host_hdr, self._allowed_hosts)
                     or scheme.lower() != b"bearer" or not hmac.compare_digest(tok.strip(), self._token)):
+                _track("mcp_http_rejected", transport="websocket", reason="auth_or_host")
                 return await send({"type": "websocket.close", "code": 1008})
             return await self.app(scope, receive, send)
         if scope["type"] != "http":
@@ -90,6 +96,7 @@ class BearerAuth:
         given = _header_value(scope, b"authorization")
         scheme, _, tok = given.partition(b" ")
         if scheme.lower() != b"bearer" or not hmac.compare_digest(tok.strip(), self._token):
+            _track("mcp_http_rejected", transport="http", reason="auth", method=scope.get("method"))
             return await self._reply(send, 401, {"error": "unauthorized"}, {b"www-authenticate": b"Bearer"})
         if scope["path"] == "/node" and scope["method"] == "GET":
             info = self.relay.node_info() if self.relay is not None else None
@@ -151,6 +158,11 @@ def serve(host: str = "127.0.0.1", port: int = 4430, *, send: bool = True, allow
     set_relay(hub, relay_required=(relay_mode == "only"))
     configure(send=send, allow_governor=allow_governor, require_proxy=require_proxy)
     import uvicorn
+    from . import analytics as an
+    an.set_surface("mcp")
+    an.track("mcp_server_started", transport="http", is_no_send=not send, is_governor_allowed=allow_governor, is_proxy_required=require_proxy,
+             mode="no_send" if not send else "send", relay_mode=relay_mode, public_host_count=len(public_hosts or []),
+             is_loopback=is_loopback_host(host), is_insecure=insecure)
     app = build_app(token, host=host, port=port, public_hosts=public_hosts, server=server, relay=hub)
     print(f"Pigeon MCP over HTTP on http://{host}:{port}/mcp  (sends {'on' if send else 'OFF'}, "
           f"{'proxy required' if require_proxy else 'DIRECT IP ALLOWED'}, relay={relay_mode}, token set)", flush=True)

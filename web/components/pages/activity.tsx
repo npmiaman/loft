@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { Compass, Eye, Fingerprint, Globe, Heart, Search, ShieldAlert, ShieldCheck, Terminal, UserPlus, Users } from "lucide-react";
+import { track } from "@/lib/analytics";
 import { api } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import type { PigeonState } from "@/lib/types";
@@ -126,11 +127,28 @@ export function ActivityList() {
     return () => { live = false; };
   }, [category, tick]);
 
-  if (err) return <Callout tone="bad" action={<Button size="sm" onClick={() => setTick(tick + 1)}>Try again</Button>}>Couldn&apos;t load the activity. {err}</Callout>;
-  if (counts?.all === 0) return <EmptyState compact title="Nothing has happened yet" />;
-
   const q = search.trim().toLowerCase();
   const shown = (rows ?? []).filter((a) => !q || [a.action, a.detail, a.email ?? "", describe(a, s).what].some((t) => t.toLowerCase().includes(q)));
+
+  const emptyReason = counts?.all === 0 ? "no_activity" : rows && shown.length === 0 ? (q ? "no_search_match" : "no_category_match") : null;
+  const prevEmpty = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (emptyReason && prevEmpty.current !== emptyReason) {
+      track("empty_state_shown", { surface: "activity", reason: emptyReason, category });
+    }
+    prevEmpty.current = emptyReason;
+  }, [emptyReason, category]);
+
+  React.useEffect(() => {
+    if (!search) return;
+    const t = setTimeout(() => {
+      track("activity_search_changed", { query_len: search.length, result_count: shown.length, category });
+    }, 400);
+    return () => clearTimeout(t);
+  }, [search, shown.length, category]);
+
+  if (err) return <Callout tone="bad" action={<Button size="sm" onClick={() => { track("activity_retry_clicked", { category }); setTick(tick + 1); }}>Try again</Button>}>Couldn&apos;t load the activity. {err}</Callout>;
+  if (counts?.all === 0) return <EmptyState compact title="Nothing has happened yet" />;
 
   return (
     <div className="space-y-4">
@@ -139,7 +157,7 @@ export function ActivityList() {
           {CATEGORIES.map((c) => {
             const active = category === c.id;
             return (
-              <button key={c.id} type="button" aria-pressed={active} onClick={() => setCategory(c.id)}
+              <button key={c.id} type="button" aria-pressed={active} onClick={() => { track("activity_category_changed", { category: c.id }); setCategory(c.id); }}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors ${
                   active ? "border-ink bg-ink text-on-ink" : "border-line bg-card text-mute hover:bg-hover hover:text-ink"}`}>
                 {c.label}

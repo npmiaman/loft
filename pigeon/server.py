@@ -7,6 +7,7 @@ browser data: clients encrypt them with the team key (see crypto.py / client.py)
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from . import analytics as an
 from .compat import default_dir, env, server_db_file
 from .logging_sop import DEFAULT_LOGGING_CONFIG, logging_options, normalize_logging_config, should_log_action
 from .storage import Conflict, Database, open_blobs
@@ -213,17 +215,55 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
 
     app = FastAPI(title="Pigeon", version="0.2")
     app.state.db, app.state.blobs = db, blobs
+    an.set_surface("server")
+    an.track("server_started", db=db.dialect, blobs=type(blobs).__name__, is_open_signup=bool(open_signup))
+
+    # Analytics: the server acts for many people, so each event names the person it is for (`u:<id>@<host hash>`, the same id the
+    # desktop app identifies them with) and the team from the route. The host hash is set per request by the middleware below.
+    req_host: contextvars.ContextVar[str] = contextvars.ContextVar("pigeon_req_host", default="")
+
+    def who(user_id) -> Optional[str]:
+        return f"u:{user_id}@{an.host_hash(req_host.get())}" if user_id is not None and req_host.get() else None
+
+    def team_group(tid) -> dict:
+        return {"$groups": {"team": f"team:{tid}@{an.host_hash(req_host.get())}"}} if tid is not None and req_host.get() else {}
+
+    def track_ev(event: str, user_id=None, tid=None, **props) -> None:
+        an.track(event, distinct_id=who(user_id), team_id=tid, **team_group(tid), **props)
+
+    @app.middleware("http")
+    async def analytics_mw(request: Request, call_next):
+        tok = req_host.set(request.url.hostname or "")
+        t0, status = time.perf_counter(), 500
+        try:
+            resp = await call_next(request)
+            status = resp.status_code
+            return resp
+        finally:
+            try:
+                route = getattr(request.scope.get("route"), "path", None) or "unmatched"
+                if route != "/health":
+                    tid = (request.scope.get("path_params") or {}).get("tid")
+                    uid = getattr(request.state, "uid", None)
+                    an.track("server_request", distinct_id=who(uid), method=request.method, route=route, status=status, ok=status < 400,
+                             duration_ms=int((time.perf_counter() - t0) * 1000), is_authed=uid is not None, **team_group(tid))
+            except Exception:
+                pass
+            req_host.reset(tok)
 
     def audit(con, team_id, user_id, action, profile_id=None, detail=""):
         con.execute("INSERT INTO audit(team_id,user_id,profile_id,action,detail,at) VALUES(?,?,?,?,?,?)",
                     (team_id, user_id, profile_id, action, detail, time.time()))
+        # every audited action is also a product event (`server_profile_created`, ...); the detail (names, emails) never is
+        track_ev("server_" + re.sub(r"[^a-z0-9]+", "_", str(action).lower()).strip("_")[:60], user_id, team_id, profile_id=profile_id,
+           detail_len=len(detail or ""))
 
     def issue_token(con, user_id: int) -> str:
         tok = secrets.token_urlsafe(32)
         con.execute("INSERT INTO tokens(hash,user_id,created) VALUES(?,?,?)", (_sha(tok), user_id, time.time()))
         return tok
 
-    def current_user(authorization: str = Header(default="")) -> dict:
+    def current_user(request: Request, authorization: str = Header(default="")) -> dict:
         if not authorization.startswith("Bearer "):
             raise HTTPException(401, "missing bearer token")
         with db.tx() as con:
@@ -231,6 +271,7 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
                               "WHERE t.hash=?", (_sha(authorization[7:]),)).fetchone()
         if not row:
             raise HTTPException(401, "bad token")
+        request.state.uid = row["id"]  # for the analytics middleware
         return dict(row)
 
     def role_in(con, team_id: int, user_id: int) -> Optional[str]:
@@ -332,6 +373,8 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
                 inv = use_invite(con, body.invite, uid)
                 con.execute("INSERT INTO members(team_id,user_id,role) VALUES(?,?,?)", (inv["team_id"], uid, inv["role"]))
                 audit(con, inv["team_id"], uid, "member.joined", detail=inv["role"])
+            track_ev("server_user_registered", uid, inv["team_id"] if inv else None, is_first_user=first, has_invite=bool(body.invite),
+               is_open_signup=bool(open_signup))
             return {"token": issue_token(con, uid), "user_id": uid, "vault_salt": salt,
                     "team_id": inv["team_id"] if inv else None}
 
@@ -340,7 +383,9 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
         with db.tx() as con:
             u = con.execute("SELECT * FROM users WHERE email=?", (body.email.strip().lower(),)).fetchone()
             if not u or not _check_pw(body.password, u["pw_hash"]):
+                track_ev("server_user_logged_in", u["id"] if u else None, ok=False, error_kind="bad_password" if u else "no_account")
                 raise HTTPException(401, "wrong email or password")
+            track_ev("server_user_logged_in", u["id"], ok=True)
             return {"token": issue_token(con, u["id"]), "user_id": u["id"], "vault_salt": u["vault_salt"]}
 
     @app.post("/auth/logout")
@@ -744,6 +789,7 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
             audit(con, p["team_id"], user["id"], "profile.synced", pid, f"v{v} {len(data)}B")
         for k in drop:
             blobs.delete(k)
+        track_ev("server_profile_uploaded", user["id"], p["team_id"], profile_id=pid, size_bytes=len(data), version=v, pruned_count=len(drop))
         return {"version": v, "sha256": sha}
 
     @app.get("/profiles/{pid}/data")
@@ -756,6 +802,8 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
         data = blobs.get(f"data-{pid}-{v}.zip")
         if data is None:
             raise HTTPException(404, "version not found")
+        track_ev("server_profile_downloaded", user["id"], p["team_id"], profile_id=pid, size_bytes=len(data), version=v,
+           is_old_version=version is not None)
         return Response(data, media_type="application/octet-stream", headers={"X-Version": str(v)})
 
     @app.get("/profiles/{pid}/versions")
@@ -1060,6 +1108,7 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
             if cap and (scope == "team" or sub):
                 used = pused(con, tid, body.kind, since, only_sub)
                 if used >= cap:
+                    track_ev("server_pigeon_limit_hit", None, tid, kind=body.kind, scope=scope, cap_count=cap, used_count=used)
                     raise HTTPException(429, json.dumps({"limit": {"scope": scope, "kind": body.kind, "cap": cap, "used": used,
                                                                    "subreddit": only_sub}}))
 
@@ -1091,13 +1140,16 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
                 "ON CONFLICT (team_id,kind,target) WHERE status IN ('claimed','done','blocked') DO NOTHING RETURNING id",
                 (tid, body.kind, key, sub, body.title, body.body, body.url, body.profile_id, user["id"], at, now)).fetchone()
             if row:
+                track_ev("server_pigeon_claimed", user["id"], tid, kind=body.kind, ok=True, is_backfill=body.at is not None, has_subreddit=bool(sub))
                 return {"claimed": True, "id": row["id"]}
             ex = con.execute("SELECT * FROM pigeon_events WHERE team_id=? AND kind=? AND target=? "
                              "AND status IN ('claimed','done','blocked') ORDER BY id DESC LIMIT 1", (tid, body.kind, key)).fetchone()
             if body.kind == "lead" and ex["at"] < now - LEAD_TTL:  # a lead nobody acted on for a week is up for grabs
                 con.execute("UPDATE pigeon_events SET profile_id=?,user_id=?,subreddit=?,title=?,body=?,url=?,at=?,updated=?,status='claimed' WHERE id=?",
                             (body.profile_id, user["id"], sub, body.title, body.body, body.url, at, now, ex["id"]))
+                track_ev("server_pigeon_claimed", user["id"], tid, kind=body.kind, ok=True, is_stale_lead=True)
                 return {"claimed": True, "id": ex["id"]}
+            track_ev("server_pigeon_claimed", user["id"], tid, kind=body.kind, ok=False, error_kind="duplicate", is_dedupe_hit=True)
             raise HTTPException(409, json.dumps({"existing": pev(con, ex)}))
 
     @app.post("/teams/{tid}/pigeon/events/{eid}")
@@ -1111,6 +1163,7 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
             if ev["user_id"] != user["id"]:
                 need_role(con, tid, user, "owner", "admin")
             con.execute("UPDATE pigeon_events SET status=?,error=?,updated=? WHERE id=?", (body.status, body.error, time.time(), eid))
+        track_ev("server_pigeon_finished", user["id"], tid, kind=ev["kind"], status=body.status, has_error=bool(body.error))
         return {"ok": True}
 
     @app.post("/teams/{tid}/pigeon/seen")
@@ -1128,6 +1181,7 @@ def create_app(data_dir: str | Path | None = None, open_signup: Optional[bool] =
                 r = con.execute(q + " LIMIT 1", args).fetchone()
                 if r:
                     out[t] = pev(con, r)
+        track_ev("server_pigeon_seen_checked", user["id"], tid, kind=body.kind, target_count=len(body.targets), seen_count=len(out))
         return {"seen": out}
 
     @app.get("/teams/{tid}/pigeon/events")

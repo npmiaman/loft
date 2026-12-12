@@ -1,7 +1,8 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { api } from "./api";
+import { initAnalytics, refreshAnalyticsIdentity, resetAnalytics, track } from "./analytics";
+import { api, ApiError, classifyError } from "./api";
 import type { PigeonState, Profile } from "./types";
 
 type Ctx = {
@@ -38,6 +39,7 @@ export function PigeonProvider({ children }: { children: (s: PigeonState | null,
   }, []);
 
   React.useEffect(() => {
+    void initAnalytics();
     refresh();
     const t = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
     const vis = () => { if (!document.hidden) refresh(); };
@@ -45,9 +47,67 @@ export function PigeonProvider({ children }: { children: (s: PigeonState | null,
     return () => { clearInterval(t); document.removeEventListener("visibilitychange", vis); };
   }, [refresh]);
 
+  const authRef = React.useRef<{ signed_in?: boolean; user_id?: number; team?: number; role?: string }>({});
+  React.useEffect(() => {
+    if (!s) return;
+    const prev = authRef.current;
+    const cur = { signed_in: s.signed_in, user_id: s.me?.id, team: s.team, role: s.role };
+    if (prev.signed_in === true && !cur.signed_in) {
+      void resetAnalytics();
+    } else if (cur.signed_in && (prev.signed_in !== true || prev.user_id !== cur.user_id || prev.team !== cur.team || prev.role !== cur.role)) {
+      if (prev.team != null && cur.team != null && prev.team !== cur.team) {
+        track("team_switched", { team_id: cur.team, role: cur.role });
+      }
+      void refreshAnalyticsIdentity();
+    }
+    authRef.current = cur;
+  }, [s]);
+
+  const offlineRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!s) return;
+    if (!offlineRef.current && error) {
+      track("app_connection_lost", { error_kind: classifyError(error, 0) });
+    } else if (offlineRef.current && !error) {
+      track("app_connection_restored");
+    }
+    offlineRef.current = error;
+  }, [s, error]);
+
+  const fetchStartRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    const alive = !!s?.jobs?.fetch?.alive;
+    if (alive && fetchStartRef.current === null) {
+      fetchStartRef.current = Date.now();
+    } else if (!alive && fetchStartRef.current !== null) {
+      const duration_ms = Math.max(0, Date.now() - fetchStartRef.current);
+      fetchStartRef.current = null;
+      const errLine = s?.jobs?.fetch?.log.find((l) => /^error:/i.test(l));
+      track("browser_install_finished", {
+        ok: !errLine,
+        duration_ms,
+        error_kind: errLine ? "browser_install_error" : undefined,
+      });
+    }
+  }, [s?.jobs?.fetch]);
+
   const act = React.useCallback(async (fn: () => Promise<unknown>, ok?: string) => {
-    try { await fn(); if (ok) toast.success(ok); await refresh(); return true; }
-    catch (e) { toast.error((e as Error).message); await refresh(); return false; }
+    try {
+      await fn();
+      if (ok) {
+        toast.success(ok);
+        track("toast_shown", { toast_type: "success", toast_id: "action_ok" });
+      }
+      await refresh();
+      return true;
+    } catch (e) {
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      toast.error(msg);
+      track("toast_shown", { toast_type: "error", toast_id: "action_error", error_kind: classifyError(msg, status) });
+      await refresh();
+      return false;
+    }
   }, [refresh]);
 
   const value = React.useMemo<Ctx | null>(() => s && ({

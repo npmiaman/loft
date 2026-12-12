@@ -16,7 +16,41 @@ const http = require('http');
 const cfg = () => vscode.workspace.getConfiguration('pigeon');
 const lib = require('./lib');
 const compose = require('./media/compose');
+const tools = require('./media/tools');
+const { createTelemetry } = require('./telemetry');
 const { SCOPE_PROMPT, MODE_PROMPT, MODES } = lib;
+
+function fileExt(p) {
+  const ext = path.extname(String(p || '')).toLowerCase();
+  return ext || '(none)';
+}
+
+function classifyToolError(content) {
+  const raw = Array.isArray(content)
+    ? content.map(x => (typeof x === 'string' ? x : (x?.text || x?.v || ''))).join(' ')
+    : String(content || '');
+  const s = raw.toLowerCase();
+  if (!s.trim()) return 'tool_error';
+  if (s.includes('proxy')) return 'proxy_error';
+  if (s.includes('no-send') || s.includes('read-only') || s.includes('drafts')) return 'read_only_mode';
+  if (s.includes('rate limit') || s.includes('429')) return 'rate_limit';
+  if (s.includes('shared limit') || s.includes('daily cap') || s.includes('cap reached')) return 'limit_reached';
+  if (s.includes('timeout') || s.includes('timed out')) return 'timeout';
+  if (s.includes('unauthorized') || s.includes('401') || s.includes('403') || s.includes('permission')) return 'permission_denied';
+  if (s.includes('not found') || s.includes('404') || s.includes('enoent')) return 'not_found';
+  if (s.includes('loft') && (s.includes('off') || s.includes('connect') || s.includes('refused'))) return 'loft_unreachable';
+  return 'tool_error';
+}
+
+function classifyHttpError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (msg.includes('no key')) return 'no_key';
+  if (msg.includes('timeout')) return 'timeout';
+  if (msg.includes('econnrefused')) return 'econnrefused';
+  const m = msg.match(/status (\d+)/);
+  if (m) return `http_${m[1]}`;
+  return err?.code ? String(err.code).toLowerCase() : 'unreachable';
+}
 
 // Claude runs in its own empty folder so it never sees the user's repo, git status or CLAUDE.md files.
 const RUN_DIR = path.join(os.tmpdir(), 'pigeon-chat');
@@ -90,6 +124,10 @@ class Chat {
     this.log = log || [];
     this.views = new Set(); // Bindings currently showing this chat
     this.proc = null;
+    this.turnCount = this.log.filter(e => e && e.type === 'user').length;
+    this.sessionStartedAt = null;
+    this.turnTools = new Map();
+    this.turnStats = null;
   }
   get id() { return this.meta.id; }
   get running() { return !!this.proc; }
@@ -103,7 +141,16 @@ class Chat {
   }
   state() { this.post(uiState(this.running)); }
 
-  stop() { if (this.proc) this.proc.kill('SIGINT'); }
+  stop(source) {
+    if (!this.proc) return;
+    if (this.turnStats) this.turnStats.stopped = true;
+    this.hub.track('chat_run_stopped', {
+      chat_id: this.id,
+      elapsed_ms: this.turnT0 ? Date.now() - this.turnT0 : 0,
+      source: source || 'unknown',
+    });
+    this.proc.kill('SIGINT');
+  }
 
   pigeonCmd() { return resolvePigeon(this.meta.cwd || workspaceDir()); }
   // Pigeon resolves its default profile folder from its working directory, so it keeps running in its project folder
@@ -131,10 +178,48 @@ class Chat {
     }
     const c = cfg();
     const m = mode();
+    const model = c.get('model');
+    this.turnCount += 1;
+    if (this.turnCount === 1 && !this.sessionStartedAt) {
+      this.sessionStartedAt = Date.now();
+      this.hub.track('chat_session_started', {
+        chat_id: this.id,
+        mode: m,
+        model: model || 'default',
+        is_resumed: !!this.meta.sessionId,
+        is_remote: !!c.get('remoteUrl'),
+      });
+    }
+    const fileCount = atts.filter(a => a.kind === 'file').length;
+    const folderCount = atts.filter(a => a.kind === 'folder').length;
+    const selectionCount = atts.filter(a => a.kind === 'snippet').length;
+    const fileExtensions = [...new Set(atts.filter(a => a.kind === 'file' && a.path).map(a => fileExt(a.path)))].slice(0, 20);
+    const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
+    this.hub.track('message_sent', {
+      chat_id: this.id,
+      turn_index: this.turnCount,
+      text_len: text.length,
+      word_count: wordCount,
+      attachment_count: atts.length,
+      file_count: fileCount,
+      folder_count: folderCount,
+      selection_count: selectionCount,
+      file_extensions: fileExtensions,
+      has_web: !!opts.web,
+      slash_command: opts.slashCommand || null,
+      source: opts.source || 'composer',
+      mode: m,
+      model: model || 'default',
+      is_remote: !!c.get('remoteUrl'),
+      is_resumed: !!this.meta.sessionId,
+    });
     let server; // Pigeon on this machine (stdio), or a hosted one (HTTPS + token) when pigeon.remoteUrl is set
     if (c.get('remoteUrl')) {
       const r = lib.remoteServer(c.get('remoteUrl'), this.hub.remoteToken, m);
-      if (r.error) return this.emit({ type: 'error', text: r.error });
+      if (r.error) {
+        this.hub.track('claude_cli_error', { chat_id: this.id, ok: false, error_kind: 'remote_config_error', error_message: r.error });
+        return this.emit({ type: 'error', text: r.error });
+      }
       server = r.config;
     } else {
       const { args: mcpArgs, env: mcpEnv } = lib.buildMcpArgs(m, k => c.get(k));
@@ -155,17 +240,33 @@ class Chat {
       '--permission-mode', m === 'plan' ? 'plan' : c.get('permissionMode')];
     for (const d of attDirs) args.push('--add-dir', d);
     if (c.get('showThinking')) args.push('--thinking-display', 'summarized'); // streams Claude's reasoning summary as thinking_delta
-    const model = c.get('model');
     if (model) args.push('--model', model);
     if (this.meta.sessionId) args.push('--resume', this.meta.sessionId);
-    args.push(...c.get('extraArgs'));
+    const extraArgs = c.get('extraArgs') || [];
+    args.push(...extraArgs);
     args.push(prompt);
     this.turnT0 = Date.now();
     this.tok = { done: 0, doneThink: 0, est: 0 };
+    this.turnTools = new Map();
+    this.turnStats = { toolCalls: 0, pigeonToolCalls: 0, toolErrors: 0, turnError: null, stopped: false, claudeMs: null, costUsd: null };
 
     let proc;
     try { proc = cp.spawn(c.get('claudePath') || 'claude', args, { cwd: this.meta.runDir, env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch (e) { return this.emit({ type: 'error', text: String(e) }); }
+    catch (e) {
+      this.hub.track('claude_cli_spawned', { chat_id: this.id, ok: false, error_kind: e.code || 'spawn_threw', mode: m, model: model || 'default', is_resumed: !!this.meta.sessionId });
+      this.hub.track('claude_cli_error', { chat_id: this.id, ok: false, error_kind: e.code || 'spawn_threw', error_message: String(e) });
+      return this.emit({ type: 'error', text: String(e) });
+    }
+    this.hub.track('claude_cli_spawned', {
+      chat_id: this.id,
+      ok: true,
+      mode: m,
+      model: model || 'default',
+      is_resumed: !!this.meta.sessionId,
+      show_thinking: !!c.get('showThinking'),
+      permission_mode: m === 'plan' ? 'plan' : c.get('permissionMode'),
+      extra_args_count: extraArgs.length,
+    });
     this.proc = proc;
     this.state(); this.hub.historyChanged();
 
@@ -180,11 +281,46 @@ class Chat {
     });
     proc.stderr.on('data', d => { err += d; });
     proc.on('error', e => {
+      const kind = e.code === 'ENOENT' ? 'enoent' : (e.code || 'proc_error');
+      if (this.turnStats) this.turnStats.turnError = kind;
+      this.hub.track('claude_cli_error', {
+        chat_id: this.id,
+        ok: false,
+        error_kind: kind,
+        error_message: e.code === 'ENOENT' ? 'Claude CLI binary not found (ENOENT)' : String(e),
+      });
       this.emit({ type: 'error', text: e.code === 'ENOENT' ? `Couldn't find the Claude Code CLI ("${c.get('claudePath')}"). Set pigeon.claudePath.` : String(e) });
     });
     proc.on('close', code => {
       this.proc = null;
-      if (code && code !== 130 && err.trim()) this.emit({ type: 'error', text: err.trim().slice(-800) });
+      const stats = this.turnStats || { toolCalls: 0, pigeonToolCalls: 0, toolErrors: 0, turnError: null, stopped: false, claudeMs: null, costUsd: null };
+      if (code && code !== 130 && err.trim()) {
+        this.hub.track('claude_cli_error', {
+          chat_id: this.id,
+          ok: false,
+          error_kind: `exit_${code}`,
+          exit_code: code,
+          error_message: err.trim().slice(-200),
+        });
+        this.emit({ type: 'error', text: err.trim().slice(-800) });
+      }
+      const ok = code === 0 && !stats.turnError;
+      this.hub.track('claude_turn_completed', {
+        chat_id: this.id,
+        turn_index: this.turnCount,
+        exit_code: code,
+        ok,
+        duration_ms: Date.now() - this.turnT0,
+        claude_duration_ms: stats.claudeMs,
+        cost_usd: stats.costUsd,
+        output_token_count: this.tok.done,
+        thinking_token_count: this.tok.doneThink,
+        tool_call_count: stats.toolCalls,
+        pigeon_tool_call_count: stats.pigeonToolCalls,
+        tool_error_count: stats.toolErrors,
+        was_stopped: stats.stopped,
+        error_kind: ok ? null : (stats.stopped ? 'interrupted' : (stats.turnError || (code != null ? `exit_${code}` : 'unknown'))),
+      });
       this.emit({ type: 'done', ms: Date.now() - this.turnT0, tokens: this.tok.done, thinking: this.tok.doneThink });
       this.hub.store.save(this, true);
       this.state(); this.hub.historyChanged();
@@ -200,8 +336,16 @@ class Chat {
     }
     if (ev.type === 'system' && ev.subtype === 'init') {
       const p = (ev.mcp_servers || []).find(s => s.name === 'pigeon');
-      this.emit({ type: 'init', model: ev.model, pigeon: p ? p.status : 'missing',
-        tools: (ev.tools || []).filter(t => t.startsWith('mcp__pigeon__')).length });
+      const pigeonStatus = p ? p.status : 'missing';
+      const pigeonTools = (ev.tools || []).filter(t => t.startsWith('mcp__pigeon__')).length;
+      this.hub.track('claude_cli_init', {
+        chat_id: this.id,
+        model: ev.model || '',
+        pigeon_mcp_status: pigeonStatus,
+        pigeon_tool_count: pigeonTools,
+        ok: pigeonStatus === 'connected',
+      });
+      this.emit({ type: 'init', model: ev.model, pigeon: pigeonStatus, tools: pigeonTools });
     } else if (ev.type === 'stream_event') {
       const x = ev.event || {}, d = x.delta;
       if (x.type === 'message_start') this.tok.est = 0;
@@ -219,14 +363,67 @@ class Chat {
     } else if (ev.type === 'assistant') {
       for (const b of ev.message?.content || []) {
         if (b.type === 'text') this.emit({ type: 'text', text: b.text });
-        else if (b.type === 'tool_use') this.emit({ type: 'tool', id: b.id, name: b.name, input: b.input });
+        else if (b.type === 'tool_use') {
+          const p = tools.present(b.name, b.input);
+          const shortName = tools.short(b.name);
+          const badge = p.live ? 'live' : p.dry ? 'dry_run' : p.kind === 'fleet' ? 'fleet' : p.kind === 'proxy' ? 'network' : 'none';
+          this.turnTools.set(b.id, { startedAt: Date.now(), name: shortName, isPigeon: p.pigeon, kind: p.kind, badge, isLive: p.live, isDry: p.dry });
+          if (this.turnStats) {
+            this.turnStats.toolCalls += 1;
+            if (p.pigeon) this.turnStats.pigeonToolCalls += 1;
+          }
+          this.hub.track('tool_call_started', {
+            chat_id: this.id,
+            tool_name: shortName,
+            is_pigeon_tool: p.pigeon,
+            tool_kind: p.kind,
+            badge,
+            is_live: p.live,
+            is_dry_run: p.dry,
+          });
+          this.emit({ type: 'tool', id: b.id, name: b.name, input: b.input });
+        }
         else if (b.type === 'thinking') this.emit({ type: 'thought', text: b.thinking || '', ms: this.thinkT0 ? Date.now() - this.thinkT0 : 0 });
       }
     } else if (ev.type === 'user') {
       for (const b of ev.message?.content || []) {
-        if (b.type === 'tool_result') this.emit({ type: 'toolResult', id: b.tool_use_id, error: !!b.is_error, content: normalize(b.content) });
+        if (b.type === 'tool_result') {
+          const meta = this.turnTools.get(b.tool_use_id);
+          this.turnTools.delete(b.tool_use_id);
+          const blocks = normalize(b.content);
+          const isErr = !!b.is_error;
+          if (isErr && this.turnStats) this.turnStats.toolErrors += 1;
+          this.hub.track('tool_call_finished', {
+            chat_id: this.id,
+            tool_name: meta?.name || 'unknown',
+            is_pigeon_tool: !!meta?.isPigeon,
+            tool_kind: meta?.kind || 'other',
+            badge: meta?.badge || 'none',
+            is_live: !!meta?.isLive,
+            is_dry_run: !!meta?.isDry,
+            ok: !isErr,
+            duration_ms: meta ? Date.now() - meta.startedAt : 0,
+            error_kind: isErr ? classifyToolError(b.content) : null,
+            has_image: blocks.some(x => x.t === 'image'),
+            result_block_count: blocks.length,
+          });
+          this.emit({ type: 'toolResult', id: b.tool_use_id, error: isErr, content: blocks });
+        }
       }
     } else if (ev.type === 'result') {
+      if (this.turnStats) {
+        this.turnStats.costUsd = ev.total_cost_usd;
+        this.turnStats.claudeMs = ev.duration_ms;
+        if (ev.is_error) this.turnStats.turnError = 'result_error';
+      }
+      if (ev.is_error) {
+        this.hub.track('claude_cli_error', {
+          chat_id: this.id,
+          ok: false,
+          error_kind: 'result_error',
+          error_message: String(ev.result || 'error'),
+        });
+      }
       this.emit({ type: 'result', cost: ev.total_cost_usd, ms: ev.duration_ms, tokens: this.tok.done, thinking: this.tok.doneThink, error: ev.is_error ? (ev.result || 'error') : null });
     }
   }
@@ -247,8 +444,18 @@ class Binding {
     this.hub = hub; this.webview = webview; this.panel = panel; this.chat = null;
     webview.onDidReceiveMessage(m => this.onMessage(m));
   }
-  bind(chat) {
-    if (this.chat) this.chat.views.delete(this);
+  bind(chat, source) {
+    const prev = this.chat;
+    if (prev && prev !== chat) {
+      this.hub.track('chat_switched', {
+        chat_id: chat.id,
+        surface_kind: this.panel ? 'editor' : 'sidebar',
+        turn_count: chat.turnCount || 0,
+        is_running: chat.running,
+        source: source || 'bind',
+      });
+    }
+    if (prev) prev.views.delete(this);
     this.chat = chat;
     chat.views.add(this);
     this.webview.postMessage({ type: 'reset' });
@@ -266,25 +473,41 @@ class Binding {
   }
   onMessage(m) {
     const chat = this.chat;
-    if (m.type === 'ready') { if (chat) this.bind(chat); }
-    else if (m.type === 'send') chat?.send(m.text, { attachments: m.attachments, web: m.web });
-    else if (m.type === 'setModel') cfg().update('model', m.model || '', vscode.ConfigurationTarget.Global).then(() => this.hub.broadcastState());
+    if (m.type === 'ready') { if (chat) this.bind(chat, 'ready'); }
+    else if (m.type === 'telemetry') this.hub.track(m.event, m.properties);
+    else if (m.type === 'send') chat?.send(m.text, { attachments: m.attachments, web: m.web, source: m.source, slashCommand: m.slashCommand });
+    else if (m.type === 'setModel') {
+      const prev = cfg().get('model') || '';
+      const next = m.model || '';
+      this.hub.track('model_changed', { from_model: prev || 'default', to_model: next || 'default', trigger: 'menu' });
+      cfg().update('model', next, vscode.ConfigurationTarget.Global).then(() => this.hub.broadcastState());
+    }
     else if (m.type === 'atQuery') this.hub.atItems(m.q || '').then(items => this.webview.postMessage({ type: 'atItems', seq: m.seq, items }));
     else if (m.type === 'pickFiles') this.hub.pickFiles().then(items => items.length && this.webview.postMessage({ type: 'attach', items }));
     else if (m.type === 'pickContext') this.hub.pickContext().then(items => items.length && this.webview.postMessage({ type: 'attach', items }));
-    else if (m.type === 'stop') chat?.stop();
-    else if (m.type === 'new') this.bind(this.hub.newChat());
-    else if (m.type === 'newTab') this.hub.openPanel(this.hub.newChat());
-    else if (m.type === 'open') { const c = this.hub.getChat(m.id); if (c) this.bind(c); }
-    else if (m.type === 'delete') this.hub.deleteChat(m.id);
+    else if (m.type === 'stop') chat?.stop(m.source || 'webview');
+    else if (m.type === 'new') this.bind(this.hub.newChat('webview_new'), 'new');
+    else if (m.type === 'newTab') this.hub.openPanel(this.hub.newChat('webview_new_tab'));
+    else if (m.type === 'open') { const c = this.hub.getChat(m.id); if (c) this.bind(c, 'history'); }
+    else if (m.type === 'delete') this.hub.deleteChat(m.id, 'webview');
     else if (m.type === 'rename' && chat) {
       const t = String(m.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      if (t && t !== chat.meta.title) { chat.meta.title = t; chat.meta.updated = Date.now(); this.hub.store.save(chat, true); this.hub.titleChanged(chat); }
+      if (t && t !== chat.meta.title) {
+        chat.meta.title = t; chat.meta.updated = Date.now(); this.hub.store.save(chat, true); this.hub.titleChanged(chat);
+        this.hub.track('chat_renamed', { chat_id: chat.id, title_len: t.length });
+      }
     }
-    else if (m.type === 'reload') vscode.commands.executeCommand('workbench.action.reloadWindow');
+    else if (m.type === 'reload') {
+      this.hub.track('window_reload_clicked', { source: 'stale_banner' });
+      vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
     else if (m.type === 'setMode' || m.type === 'cycleMode') {
-      const next = m.type === 'setMode' ? m.mode : MODES[(MODES.indexOf(mode()) + 1) % MODES.length];
-      if (MODES.includes(next)) cfg().update('mode', next, vscode.ConfigurationTarget.Global).then(() => this.hub.broadcastState());
+      const prev = mode();
+      const next = m.type === 'setMode' ? m.mode : MODES[(MODES.indexOf(prev) + 1) % MODES.length];
+      if (MODES.includes(next)) {
+        this.hub.track('mode_changed', { from_mode: prev, to_mode: next, trigger: m.trigger || (m.type === 'cycleMode' ? 'shift_tab' : 'menu') });
+        cfg().update('mode', next, vscode.ConfigurationTarget.Global).then(() => this.hub.broadcastState());
+      }
     }
   }
   dispose() { if (this.chat) this.chat.views.delete(this); this.hub.bindings.delete(this); }
@@ -295,7 +518,7 @@ class Binding {
 // Watches the Loft app from the extension host (not through Claude): is it up, how many browsers run, and is any running
 // profile without a proxy. Loopback only, direct (no proxy), key from `pigeon apikey`. Feeds the header chip and "Stop agents".
 class Fleet {
-  constructor(hub) { this.hub = hub; this.key = null; this.state = { up: false, running: 0, noProxy: 0 }; this.timer = null; this.profiles = []; }
+  constructor(hub) { this.hub = hub; this.key = null; this.state = { up: false, running: 0, noProxy: 0 }; this.timer = null; this.profiles = []; this.hasPolled = false; }
   start() { this.poll(); this.timer = setInterval(() => this.poll(), 20000); }
   stop() { clearInterval(this.timer); }
   pigeon() { return resolvePigeon(workspaceDir()); }
@@ -316,18 +539,34 @@ class Fleet {
     });
   }
   async poll() {
-    let next;
+    let next, errorKind = null;
     if (cfg().get('remoteUrl')) { // Loft is on a server: this machine has nothing to poll
       next = { up: true, running: 0, noProxy: 0, remote: true };
-      if (JSON.stringify(next) !== JSON.stringify(this.state)) { this.state = next; this.hub.broadcastFleet(); }
-      return;
+    } else {
+      try {
+        this.profiles = await this.profilesNow();
+        const live = this.profiles.filter(p => p.running);
+        next = { up: true, running: live.length, noProxy: live.filter(p => !p.proxy_host).length };
+      } catch (e) {
+        this.profiles = [];
+        next = { up: false, running: 0, noProxy: 0 };
+        errorKind = classifyHttpError(e);
+      }
     }
-    try {
-      this.profiles = await this.profilesNow();
-      const live = this.profiles.filter(p => p.running);
-      next = { up: true, running: live.length, noProxy: live.filter(p => !p.proxy_host).length };
-    } catch { this.profiles = []; next = { up: false, running: 0, noProxy: 0 }; }
-    if (JSON.stringify(next) !== JSON.stringify(this.state)) { this.state = next; this.hub.broadcastFleet(); }
+    const changed = JSON.stringify(next) !== JSON.stringify(this.state);
+    if (changed) { this.state = next; this.hub.broadcastFleet(); }
+    if (changed || !this.hasPolled) {
+      this.hasPolled = true;
+      this.hub?.track?.('loft_status_changed', {
+        status: next.remote ? 'remote' : next.up ? 'up' : 'off',
+        is_up: !!next.up,
+        is_remote: !!next.remote,
+        running_browser_count: next.running,
+        no_proxy_count: next.noProxy,
+        has_no_proxy_warning: next.noProxy > 0,
+        error_kind: errorKind,
+      });
+    }
   }
   // Stop every agent that is running (the browsers stay open): the same as `pigeon agent detach ID`. Returns how many it asked.
   async stopAgents() {
@@ -339,8 +578,9 @@ class Fleet {
 }
 
 class Hub {
-  constructor(context) {
+  constructor(context, telemetry) {
     this.context = context;
+    this.telemetry = telemetry || null;
     this.store = new Store(path.join(context.globalStorageUri.fsPath, 'chats'));
     this.chats = new Map(); // live chats (loaded or created this session)
     this.bindings = new Set();
@@ -352,10 +592,12 @@ class Hub {
     context.subscriptions.push(context.secrets.onDidChange(e => { if (e.key === 'pigeon.remoteToken') context.secrets.get(e.key).then(t => { this.remoteToken = t || ''; }); }));
     context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(ed => { if (ed) this.lastEditor = ed; }));
   }
-  newChat() {
+  track(event, props) { this.telemetry?.capture(event, props); }
+  newChat(source) {
     const now = Date.now();
     const chat = new Chat(this, { id: crypto.randomUUID(), title: '', sessionId: null, created: now, updated: now, cwd: workspaceDir() }, []);
     this.chats.set(chat.id, chat);
+    this.track('chat_created', { chat_id: chat.id, source: source || 'unknown' });
     return chat;
   }
   getChat(id) {
@@ -366,9 +608,18 @@ class Hub {
     this.chats.set(id, chat);
     return chat;
   }
-  deleteChat(id) {
+  deleteChat(id, source) {
     const chat = this.chats.get(id);
-    if (chat) { chat.stop(); for (const b of [...chat.views]) b.bind(this.newChat()); this.chats.delete(id); }
+    this.track('chat_deleted', { chat_id: id, turn_count: chat?.turnCount || 0, was_running: !!chat?.running, source: source || 'unknown' });
+    if (chat && chat.turnCount > 0) {
+      this.track('chat_session_ended', {
+        chat_id: id,
+        turn_count: chat.turnCount,
+        duration_ms: Date.now() - (chat.sessionStartedAt || chat.meta.created || Date.now()),
+        reason: 'deleted',
+      });
+    }
+    if (chat) { chat.stop('delete'); for (const b of [...chat.views]) b.bind(this.newChat('deleted_replacement'), 'deleted_replacement'); this.chats.delete(id); }
     this.store.remove(id);
     this.historyChanged();
   }
@@ -384,7 +635,18 @@ class Hub {
   }
   async pickFiles() {
     const uris = await vscode.window.showOpenDialog({ canSelectMany: true, openLabel: 'Attach to Pigeon chat' });
-    return (uris || []).map(u => ({ kind: 'file', path: u.fsPath, label: path.basename(u.fsPath) }));
+    const items = (uris || []).map(u => ({ kind: 'file', path: u.fsPath, label: path.basename(u.fsPath) }));
+    const exts = [...new Set(items.map(i => fileExt(i.path)))].slice(0, 20);
+    this.track('context_picker_completed', {
+      picker: 'file_dialog',
+      cancelled: !items.length,
+      picked_count: items.length,
+      file_count: items.length,
+      folder_count: 0,
+      snippet_count: 0,
+      file_extensions: exts,
+    });
+    return items;
   }
   // The `@` picker: the editor's selection and file, the web token, then workspace folders and files, ranked for what was typed.
   async workspaceRels() {
@@ -426,7 +688,20 @@ class Hub {
       items.push({ label: path.basename(rel), description: path.dirname(rel) === '.' ? '' : path.dirname(rel), pick: () => ({ kind: 'file', path: f.fsPath, label: path.basename(rel) }) });
     }
     const picked = await vscode.window.showQuickPick(items, { canPickMany: true, placeHolder: 'Add context to this Pigeon chat', matchOnDescription: true });
-    return (picked || []).filter(p => p.pick).map(p => p.pick());
+    const res = (picked || []).filter(p => p.pick).map(p => p.pick());
+    const fileCount = res.filter(i => i.kind === 'file').length;
+    const snippetCount = res.filter(i => i.kind === 'snippet').length;
+    const exts = [...new Set(res.filter(i => i.kind === 'file' && i.path).map(i => fileExt(i.path)))].slice(0, 20);
+    this.track('context_picker_completed', {
+      picker: 'quick_pick',
+      cancelled: !picked || !res.length,
+      picked_count: res.length,
+      file_count: fileCount,
+      folder_count: 0,
+      snippet_count: snippetCount,
+      file_extensions: exts,
+    });
+    return res;
   }
   broadcastFleet() { for (const b of this.bindings) b.webview.postMessage({ type: 'fleet', ...this.fleet.state }); }
   broadcastState() { for (const b of this.bindings) b.webview.postMessage(uiState(!!b.chat?.running)); }
@@ -443,7 +718,8 @@ class Hub {
   }
   webviewOptions() { return { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] }; }
 
-  adoptPanel(panel, chat) {
+  adoptPanel(panel, chat, opts = {}) {
+    const openedAt = Date.now();
     panel.iconPath = { light: vscode.Uri.joinPath(this.context.extensionUri, 'media', 'pigeon-light.svg'), dark: vscode.Uri.joinPath(this.context.extensionUri, 'media', 'pigeon-dark.svg') };
     panel.webview.options = this.webviewOptions();
     panel.webview.html = this.html(panel.webview);
@@ -451,8 +727,22 @@ class Hub {
     this.bindings.add(b);
     b.bind(chat);
     this.lastPanel = panel;
-    panel.onDidChangeViewState(e => { if (e.webviewPanel.active) this.lastPanel = panel; });
-    panel.onDidDispose(() => { b.dispose(); if (this.lastPanel === panel) this.lastPanel = null; this.historyChanged(); });
+    this.track('panel_opened', { surface_kind: 'editor', restored: !!opts.restored, has_restored_chat: !!opts.hasRestoredChat });
+    let lastVisible = panel.visible, lastActive = panel.active;
+    panel.onDidChangeViewState(e => {
+      if (e.webviewPanel.active) this.lastPanel = panel;
+      if (e.webviewPanel.visible !== lastVisible || e.webviewPanel.active !== lastActive) {
+        lastVisible = e.webviewPanel.visible;
+        lastActive = e.webviewPanel.active;
+        this.track('panel_visibility_changed', { surface_kind: 'editor', is_visible: lastVisible, is_active: lastActive });
+      }
+    });
+    panel.onDidDispose(() => {
+      this.track('panel_closed', { surface_kind: 'editor', duration_ms: Date.now() - openedAt });
+      b.dispose();
+      if (this.lastPanel === panel) this.lastPanel = null;
+      this.historyChanged();
+    });
     this.historyChanged();
     return b;
   }
@@ -477,7 +767,23 @@ function normalize(c) {
     : { t: 'text', v: x.text || '' });
 }
 
-let hub;
+let hub, telemetry;
+const TRACKED_SETTINGS = [
+  'mode', 'model', 'permissionMode', 'showThinking', 'requireProxy',
+  'maxBrowsers', 'allowSend', 'telemetry', 'posthogHost',
+  'posthogKey', 'command', 'claudePath', 'remoteUrl', 'extraArgs',
+];
+const SECRET_OR_PATH_SETTINGS = new Set(['posthogKey', 'command', 'claudePath', 'remoteUrl']);
+function snapshotSettings() {
+  const c = cfg(), snap = {};
+  for (const k of TRACKED_SETTINGS) {
+    const v = c.get(k);
+    if (SECRET_OR_PATH_SETTINGS.has(k)) snap[k] = Boolean(v);
+    else if (k === 'extraArgs') snap[k] = Array.isArray(v) ? v.length : 0;
+    else snap[k] = v;
+  }
+  return snap;
+}
 // A newer Pigeon installed next to this one only takes over after a window reload; say so with a one-click button.
 function watchForUpdates(context) {
   const dir = path.dirname(context.extensionPath), mine = VERSION;
@@ -489,71 +795,180 @@ function watchForUpdates(context) {
     try { for (const f of fs.readdirSync(dir)) { const m = f.match(/^pigeon\.pigeon-vscode-(\d+\.\d+\.\d+)$/); if (m && newer(m[1]) && fs.existsSync(path.join(dir, f, 'package.json'))) found = m[1]; } } catch { return; }
     if (!found) return;
     shown = true;
-    vscode.window.showInformationMessage(`Pigeon ${found} is installed. Reload the window to use it.`, 'Reload').then(c => { if (c === 'Reload') vscode.commands.executeCommand('workbench.action.reloadWindow'); else shown = false; });
+    telemetry?.capture('update_banner_shown', { new_version: found, current_version: VERSION });
+    vscode.window.showInformationMessage(`Pigeon ${found} is installed. Reload the window to use it.`, 'Reload').then(c => {
+      telemetry?.capture('update_banner_action', { action: c === 'Reload' ? 'reload' : 'dismissed', new_version: found });
+      if (c === 'Reload') vscode.commands.executeCommand('workbench.action.reloadWindow'); else shown = false;
+    });
   };
   const t = setInterval(check, 5000);
   context.subscriptions.push({ dispose: () => clearInterval(t) });
 }
 
 function activate(context) {
+  const actT0 = Date.now();
+  telemetry = createTelemetry({ vscode, context, version: VERSION });
+  let settingsSnap = snapshotSettings();
   watchForUpdates(context);
-  hub = new Hub(context);
+  hub = new Hub(context, telemetry);
   hub.fleet.start();
   context.subscriptions.push({ dispose: () => hub.fleet.stop() });
-  const recentOrNew = () => { const m = hub.store.list()[0]; return (m && hub.getChat(m.id)) || hub.newChat(); };
+  const recentOrNew = () => { const m = hub.store.list()[0]; return (m && hub.getChat(m.id)) || hub.newChat('resume'); };
+  if (typeof vscode.env?.onDidChangeTelemetryEnabled === 'function') {
+    context.subscriptions.push(vscode.env.onDidChangeTelemetryEnabled(enabled => {
+      telemetry.refresh();
+      if (enabled) telemetry.capture('telemetry_enabled_changed', { is_enabled: true });
+    }));
+  }
+  if (typeof vscode.workspace?.onDidChangeConfiguration === 'function') {
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
+      if (!e.affectsConfiguration('pigeon')) return;
+      telemetry.refresh();
+      const nextSnap = snapshotSettings();
+      for (const k of TRACKED_SETTINGS) {
+        if (nextSnap[k] === settingsSnap[k]) continue;
+        if (k === 'mode') telemetry.capture('mode_changed', { from_mode: settingsSnap[k], to_mode: nextSnap[k], trigger: 'setting' });
+        if (k === 'model') telemetry.capture('model_changed', { from_model: settingsSnap[k] || 'default', to_model: nextSnap[k] || 'default', trigger: 'setting' });
+        if (SECRET_OR_PATH_SETTINGS.has(k)) {
+          telemetry.capture('setting_changed', { setting_name: `pigeon.${k}`, is_set: nextSnap[k] });
+        } else if (k === 'extraArgs') {
+          telemetry.capture('setting_changed', { setting_name: `pigeon.${k}`, arg_count: nextSnap[k] });
+        } else {
+          telemetry.capture('setting_changed', { setting_name: `pigeon.${k}`, value: nextSnap[k] });
+        }
+      }
+      settingsSnap = nextSnap;
+    }));
+  }
   context.subscriptions.push(
-    vscode.window.registerUriHandler({ handleUri: () => vscode.commands.executeCommand('pigeon.open') }),
+    vscode.window.registerUriHandler({
+      handleUri: uri => {
+        telemetry.capture('uri_handled', { has_query: Boolean(uri && uri.query), path_len: (uri && uri.path ? uri.path.length : 0) });
+        return vscode.commands.executeCommand('pigeon.open');
+      },
+    }),
     vscode.window.registerWebviewViewProvider('pigeon.chat', {
       resolveWebviewView(view) {
+        const openedAt = Date.now();
         view.webview.options = hub.webviewOptions();
         view.webview.html = hub.html(view.webview);
         const b = new Binding(hub, view.webview, null);
         hub.bindings.add(b);
-        b.bind(hub.newChat());
-        view.onDidDispose(() => b.dispose());
+        b.bind(hub.newChat('sidebar'));
+        telemetry.capture('panel_opened', { surface_kind: 'sidebar', restored: false });
+        if (typeof view.onDidChangeVisibility === 'function') {
+          view.onDidChangeVisibility(() => telemetry.capture('panel_visibility_changed', { surface_kind: 'sidebar', is_visible: view.visible }));
+        }
+        view.onDidDispose(() => {
+          telemetry.capture('panel_closed', { surface_kind: 'sidebar', duration_ms: Date.now() - openedAt });
+          b.dispose();
+        });
       },
     }, { webviewOptions: { retainContextWhenHidden: true } }),
     // Tabs come back after a VS Code restart, each on the chat it was showing.
     vscode.window.registerWebviewPanelSerializer('pigeon.panel', {
       async deserializeWebviewPanel(panel, state) {
-        hub.adoptPanel(panel, (state?.chatId && hub.getChat(state.chatId)) || hub.newChat());
+        const restored = Boolean(state?.chatId && hub.getChat(state.chatId));
+        hub.adoptPanel(panel, (state?.chatId && hub.getChat(state.chatId)) || hub.newChat('restored'), { restored: true, hasRestoredChat: restored });
       },
     }),
     vscode.commands.registerCommand('pigeon.open', () => {
+      const action = hub.lastPanel ? 'reveal' : 'create';
+      telemetry.capture('command_executed', { command: 'pigeon.open', action });
       if (hub.lastPanel) return hub.lastPanel.reveal();
-      hub.openPanel(hub.newChat());
+      hub.openPanel(hub.newChat('command_open'));
     }),
-    vscode.commands.registerCommand('pigeon.newTab', () => hub.openPanel(hub.newChat())),
-    vscode.commands.registerCommand('pigeon.newChat', () => { const b = hub.activeBinding(); b ? b.bind(hub.newChat()) : hub.openPanel(hub.newChat()); }),
-    vscode.commands.registerCommand('pigeon.resume', () => hub.openPanel(recentOrNew())),
+    vscode.commands.registerCommand('pigeon.newTab', () => {
+      telemetry.capture('command_executed', { command: 'pigeon.newTab' });
+      return hub.openPanel(hub.newChat('command_new_tab'));
+    }),
+    vscode.commands.registerCommand('pigeon.newChat', () => {
+      const b = hub.activeBinding();
+      telemetry.capture('command_executed', { command: 'pigeon.newChat', target: b ? 'existing_binding' : 'new_panel' });
+      b ? b.bind(hub.newChat('command_new_chat'), 'new_chat') : hub.openPanel(hub.newChat('command_new_chat'));
+    }),
+    vscode.commands.registerCommand('pigeon.resume', () => {
+      const hasHistory = hub.store.list().length > 0;
+      telemetry.capture('command_executed', { command: 'pigeon.resume', has_history: hasHistory });
+      return hub.openPanel(recentOrNew());
+    }),
     vscode.commands.registerCommand('pigeon.history', async () => {
       const items = hub.store.list().map(m => ({ label: (hub.chats.get(m.id)?.running ? '$(loading~spin) ' : '') + m.title, description: new Date(m.updated).toLocaleString(), id: m.id }));
-      if (!items.length) return vscode.window.showInformationMessage('No Pigeon chats yet.');
+      if (!items.length) {
+        telemetry.capture('command_executed', { command: 'pigeon.history', history_count: 0, picked: false, is_empty: true });
+        return vscode.window.showInformationMessage('No Pigeon chats yet.');
+      }
       const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Open a Pigeon chat', matchOnDescription: true });
+      telemetry.capture('command_executed', { command: 'pigeon.history', history_count: items.length, picked: !!pick, is_empty: false });
       if (!pick) return;
       const chat = hub.getChat(pick.id);
       const b = hub.activeBinding();
-      b ? (b.bind(chat), b.panel?.reveal()) : hub.openPanel(chat);
+      b ? (b.bind(chat, 'command_history'), b.panel?.reveal()) : hub.openPanel(chat);
     }),
-    vscode.commands.registerCommand('pigeon.stop', () => hub.activeBinding()?.chat?.stop()),
+    vscode.commands.registerCommand('pigeon.stop', () => {
+      const chat = hub.activeBinding()?.chat;
+      telemetry.capture('command_executed', { command: 'pigeon.stop', was_running: !!chat?.running });
+      chat?.stop('command');
+    }),
     vscode.commands.registerCommand('pigeon.setRemoteToken', async () => {
       const t = await vscode.window.showInputBox({ title: 'Pigeon: token for the hosted server', prompt: 'The PIGEON_MCP_TOKEN from the server. Kept in VS Code\'s secret storage, not in settings.',
         password: true, ignoreFocusOut: true });
-      if (t === undefined) return;
-      if (!t.trim()) await context.secrets.delete('pigeon.remoteToken'); else await context.secrets.store('pigeon.remoteToken', t.trim());
-      hub.remoteToken = t.trim();
-      vscode.window.showInformationMessage(t.trim() ? 'Pigeon: token saved.' : 'Pigeon: token removed.');
+      if (t === undefined) {
+        telemetry.capture('command_executed', { command: 'pigeon.setRemoteToken', action: 'cancelled', ok: true });
+        return;
+      }
+      const trimmed = t.trim();
+      if (!trimmed) await context.secrets.delete('pigeon.remoteToken'); else await context.secrets.store('pigeon.remoteToken', trimmed);
+      hub.remoteToken = trimmed;
+      telemetry.capture('command_executed', { command: 'pigeon.setRemoteToken', action: trimmed ? 'saved' : 'removed', ok: true });
+      vscode.window.showInformationMessage(trimmed ? 'Pigeon: token saved.' : 'Pigeon: token removed.');
     }),
     vscode.commands.registerCommand('pigeon.stopAgents', async () => {
-      if (cfg().get('remoteUrl')) return vscode.window.showInformationMessage('Loft runs on your server: ask Pigeon in the chat to stop the agent (it calls agent_stop).');
+      if (cfg().get('remoteUrl')) {
+        telemetry.capture('command_executed', { command: 'pigeon.stopAgents', is_remote: true, ok: true });
+        return vscode.window.showInformationMessage('Loft runs on your server: ask Pigeon in the chat to stop the agent (it calls agent_stop).');
+      }
+      const t0 = Date.now();
       const n = await hub.fleet.stopAgents();
+      const durationMs = Date.now() - t0;
+      telemetry.capture('command_executed', { command: 'pigeon.stopAgents', is_remote: false, stopped_count: n, duration_ms: durationMs, ok: true });
+      telemetry.capture('agents_stopped', { stopped_count: n, duration_ms: durationMs, ok: true });
       vscode.window.showInformationMessage(n ? `Asked ${n} running profile${n === 1 ? '' : 's'} to stop their agent (the browsers stay open).` : 'No Pigeon browsers are running.');
     }),
   );
+  telemetry.capture('extension_activated', {
+    duration_ms: Date.now() - actT0,
+    ok: true,
+    mode: mode(),
+    model: cfg().get('model') || 'default',
+    has_remote_url: !!cfg().get('remoteUrl'),
+    has_remote_token: !!hub.remoteToken,
+    history_count: hub.store.list().length,
+    is_telemetry_enabled: vscode.env?.isTelemetryEnabled !== false,
+  });
 }
 
 function deactivate() {
-  if (!hub) return;
-  for (const c of hub.chats.values()) { c.stop(); hub.store.save(c, true); }
+  if (!hub) return telemetry ? telemetry.shutdown() : undefined;
+  let runningCount = 0;
+  for (const c of hub.chats.values()) {
+    if (c.running) runningCount += 1;
+    if (c.turnCount > 0) {
+      telemetry?.capture('chat_session_ended', {
+        chat_id: c.id,
+        turn_count: c.turnCount,
+        duration_ms: Date.now() - (c.sessionStartedAt || c.meta.created || Date.now()),
+        reason: 'deactivated',
+      });
+    }
+    c.stop('deactivate');
+    hub.store.save(c, true);
+  }
+  telemetry?.capture('extension_deactivated', {
+    active_chat_count: hub.chats.size,
+    running_chat_count: runningCount,
+    open_binding_count: hub.bindings.size,
+  });
+  return telemetry?.shutdown();
 }
 module.exports = { activate, deactivate, Hub, Chat, Store, Binding, Fleet };

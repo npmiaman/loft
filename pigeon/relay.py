@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import analytics as an
 from .netguard import direct_client, require_loopback
 
 
@@ -80,6 +81,9 @@ class RelayHub:
                 old_loop.call_soon_threadsafe(lambda: asyncio.create_task(old_ws.close(code=4000, reason="replaced")))
             except Exception:
                 pass
+        import time
+        t0, replies = time.time(), 0
+        an.track("relay_node_connected", is_replacing=old_ws is not None and old_ws is not websocket)
         try:
             while True:
                 raw = await websocket.receive_text()
@@ -96,6 +100,7 @@ class RelayHub:
                 with self._lock:
                     fut = self._pending.pop(req_id, None)
                 if fut is not None and not fut.done():
+                    replies += 1
                     fut.set_result((int(msg.get("status", 200)), msg.get("json")))
         except Exception:
             pass
@@ -108,6 +113,7 @@ class RelayHub:
                     self._node = ""
             if is_current:
                 self._fail_pending("User browser node disconnected")
+            an.track("relay_node_disconnected", duration_ms=int((time.time() - t0) * 1000), reply_count=replies, is_current=is_current)
 
     async def _send_async(self, method: str, path: str, body: dict | None, timeout: float) -> tuple[int, Any]:
         with self._lock:
@@ -131,14 +137,20 @@ class RelayHub:
         with self._lock:
             ws, loop = self._ws, self._loop
         if ws is None or loop is None:
+            an.track("relay_request", ok=False, method=method.upper(), error_kind="no_node")
             raise RuntimeError(
                 "No user browser node is connected. On your computer, run `pigeon app --no-window` "
                 "and `pigeon bridge https://<your-domain>` to run Camoufox locally."
             )
+        import time
+        t0 = time.perf_counter()
         cfut = asyncio.run_coroutine_threadsafe(self._send_async(method, path, body, timeout), loop)
         try:
-            return cfut.result(timeout=timeout + 5.0)
+            out = cfut.result(timeout=timeout + 5.0)
+            an.track("relay_request", ok=out[0] < 400, status=out[0], method=method.upper(), duration_ms=int((time.perf_counter() - t0) * 1000))
+            return out
         except TimeoutError:
+            an.track("relay_request", ok=False, method=method.upper(), error_kind="timeout", duration_ms=int((time.perf_counter() - t0) * 1000))
             raise RuntimeError(f"User browser node timed out after {int(timeout)}s on {method} {path}")
 
 
@@ -234,6 +246,8 @@ def serve_bridge(
 
     ws_url = _to_ws_url(remote_url)
     delay = 1.0
+    an.set_surface("cli")
+    an.track("bridge_started", is_wss=ws_url.startswith("wss://"), has_node_name=bool(node_name))
     print(f"Connecting local Camoufox browser node to {ws_url} ...", flush=True)
     while True:
         connected = False
@@ -242,14 +256,17 @@ def serve_bridge(
             nonlocal connected, delay
             connected = True
             delay = 1.0
+            an.track("bridge_connected")
             print(f"Connected to {ws_url} — remote MCP now drives Camoufox on this machine.", flush=True)
 
         try:
             asyncio.run(run_bridge_once(remote_url, token, app_base=app_base, api_key=api_key, node_name=node_name, on_ready=ready))
         except KeyboardInterrupt:
+            an.track("bridge_stopped")
             print("Bridge stopped.", flush=True)
             return
         except Exception as e:
+            an.track("bridge_disconnected", was_connected=connected, error_kind=type(e).__name__, retry_delay_ms=int(delay * 1000))
             print(f"Bridge connection ended ({type(e).__name__}: {e}); retrying in {int(delay)}s...", flush=True)
         if connected:
             print("Bridge disconnected; reconnecting...", flush=True)

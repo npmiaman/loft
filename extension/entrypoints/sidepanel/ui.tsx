@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { track } from '../../lib/telemetry';
 import type { LeadStatus } from '../../lib/types';
 
 export const send = <T = Record<string, unknown>,>(msg: Record<string, unknown>): Promise<{ ok: boolean; error?: string } & T> =>
@@ -78,21 +79,34 @@ export interface ConfirmOpts {
   body?: React.ReactNode;
   confirm: string;
   danger?: boolean;
+  telemetryName?: string;
 }
 type Ask = (o: ConfirmOpts) => Promise<boolean>;
 const ConfirmCtx = createContext<Ask>(async () => false);
 export const useConfirm = () => useContext(ConfirmCtx);
 
 export function ConfirmProvider({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState<(ConfirmOpts & { resolve: (v: boolean) => void }) | null>(null);
+  const [open, setOpen] = useState<(ConfirmOpts & { resolve: (v: boolean) => void; openedAt: number }) | null>(null);
   const ok = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const back = useRef<Element | null>(null);
   const ask = useCallback<Ask>((o) => new Promise((resolve) => {
     back.current = document.activeElement;
-    setOpen({ ...o, resolve });
+    track('dialog_opened', {
+      dialog_kind: o.telemetryName ?? 'confirm',
+      danger: !!o.danger,
+    });
+    setOpen({ ...o, resolve, openedAt: Date.now() });
   }), []);
   const close = (v: boolean) => {
+    if (open) {
+      track('dialog_closed', {
+        dialog_kind: open.telemetryName ?? 'confirm',
+        confirmed: v,
+        danger: !!open.danger,
+        duration_ms: Math.max(0, Date.now() - open.openedAt),
+      });
+    }
     open?.resolve(v);
     setOpen(null);
     (back.current as HTMLElement | null)?.focus?.();

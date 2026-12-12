@@ -195,6 +195,21 @@
           "type": "string",
           "default": "",
           "description": "Use a Pigeon server hosted elsewhere (pigeon mcp --http behind HTTPS), e.g. https://mcp.example.com/mcp. Empty = Pigeon on this machine. Set the token with \"Pigeon: Set Remote Token\"; Drafts and Plan modes are still enforced, by the server, for this session."
+        },
+        "pigeon.telemetry": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send anonymous product analytics to PostHog (also respects VS Code's telemetry.telemetryLevel)."
+        },
+        "pigeon.posthogKey": {
+          "type": "string",
+          "default": "",
+          "description": "PostHog project API key (overrides POSTHOG_KEY). Empty = analytics disabled."
+        },
+        "pigeon.posthogHost": {
+          "type": "string",
+          "default": "",
+          "description": "PostHog ingestion host (overrides POSTHOG_HOST). Empty = https://us.i.posthog.com."
         }
       }
     }

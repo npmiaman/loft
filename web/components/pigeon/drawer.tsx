@@ -2,6 +2,7 @@
 import { ArrowRight, Sparkles, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import * as React from "react";
+import { page, restoreBasePage, track } from "@/lib/analytics";
 import { friendly, isNoAiKey } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import { msgs, people, pigeonWords } from "@/lib/utils";
@@ -18,7 +19,7 @@ const TABS = [["leads", "People", People], ["run", "Run", Run], ["comments", "Co
 
 /** The one thing to do next, in a sentence. */
 function Next({ go }: { go: (t: string) => void }) {
-  const { st, busy } = usePg();
+  const { id, st, busy } = usePg();
   if (!st) return null;
   const n = (k: string) => st.leads?.[k] ?? 0;
   let text: React.ReactNode, to: [string, string] | null = null;
@@ -31,7 +32,7 @@ function Next({ go }: { go: (t: string) => void }) {
   else text = "All caught up. Press Start on the Run tab to find more people.";
   return (
     <Callout icon={<Sparkles className="size-4 shrink-0 text-acc" aria-hidden />}
-      action={to && <Button size="sm" variant="primary" onClick={() => go(to![0])}>{to[1]} <ArrowRight aria-hidden /></Button>}>{text}</Callout>
+      action={to && <Button size="sm" variant="primary" onClick={() => { track("agent_next_cta_clicked", { profile_id: id, target_tab: to![0] }); go(to![0]); }}>{to[1]} <ArrowRight aria-hidden /></Button>}>{text}</Callout>
   );
 }
 
@@ -44,10 +45,15 @@ export function useGoto(setTab: (t: string) => void) {
 }
 
 function LastError() {
-  const { st, goto } = usePg();
+  const { id, st, goto } = usePg();
+  const errKey = st?.last && !st.last.ok && st.last.error ? `${st.last.kind}:${st.last.error}` : null;
+  React.useEffect(() => {
+    if (!errKey || !st?.last) return;
+    track("agent_last_error_shown", { profile_id: id, job: st.last.kind, is_no_ai_key: isNoAiKey(friendly(st.last.error ?? "")) });
+  }, [errKey, id, st]);
   if (!st?.last || st.last.ok || !st.last.error) return null;
   const m = friendly(st.last.error);
-  if (isNoAiKey(m)) return <div className="mb-3"><Callout tone="warn" action={<Button size="sm" variant="primary" onClick={() => goto("settings")}>Add AI key</Button>}>{m}</Callout></div>;
+  if (isNoAiKey(m)) return <div className="mb-3"><Callout tone="warn" action={<Button size="sm" variant="primary" onClick={() => { track("agent_add_key_cta_clicked", { profile_id: id }); goto("settings"); }}>Add AI key</Button>}>{m}</Callout></div>;
   return <div className="mb-3 text-sm text-bad">{JOB_TITLE[st.last.kind] ?? "The last job"} didn&apos;t finish: {m}</div>;
 }
 const JOB_TITLE: Record<string, string> = { run: "The run", scan: "The page scan", replies: "Checking replies", doctor: "The Reddit check", send: "Sending", post: "Posting the comment", submit: "Posting", setup: "Reading your product", discover: "Finding subreddits" };
@@ -72,7 +78,7 @@ function Body({ id, onClose, tab, setTab }: { id: number; onClose: () => void; t
           </div>
         </div>
         <div className="flex items-center gap-1">
-          {st && st.state !== "idle" && <Button size="sm" variant="danger" onClick={() => pg.run(() => fetchStop(id), "Stopping the agent…")}>Stop</Button>}
+          {st && st.state !== "idle" && <Button size="sm" variant="danger" onClick={() => { track("agent_stop_clicked", { profile_id: id, source: "drawer" }); pg.run(() => fetchStop(id), "Stopping the agent…"); }}>Stop</Button>}
           <IconButton icon={X} label="Close agent controls" onClick={onClose} />
         </div>
       </div>
@@ -117,7 +123,15 @@ export function PigeonDrawer({ id, onClose }: { id: number | null; onClose: () =
   const open = useGoto(setTab);
   const goto = React.useCallback(async (t: string) => { if (t === tab || (await leave())) open(t); }, [leave, open, tab]);
   const close = React.useCallback(async () => { if (await leave()) onClose(); }, [leave, onClose]);
-  React.useEffect(() => { if (id == null) setTab("leads"); }, [id]);
+  React.useEffect(() => {
+    if (id == null) { setTab("leads"); return; }
+    page(`/dashboard/accounts/agent/${tab}`, { profile_id: id, tab });
+    track("drawer_tab_viewed", { profile_id: id, tab });
+  }, [id, tab]);
+  React.useEffect(() => {
+    if (id == null) return;
+    return () => restoreBasePage();
+  }, [id]);
   return (
     <Drawer open={id != null} onOpenChange={(o) => { if (!o) close(); }} label="Agent controls">
       {id != null && <PgProvider id={id} goto={goto} setDirty={setDirty}><Body id={id} onClose={close} tab={tab} setTab={goto} /></PgProvider>}

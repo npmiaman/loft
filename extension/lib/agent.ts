@@ -9,9 +9,14 @@ import { browserDeps as realDeps } from './scout/browser-deps';
 import { fetchRules } from './sop/compile';
 import { planStatus } from './sop/plan';
 import { commitItem, getWarmup, runWarmup, type Io } from './sop/run';
+import { classifyError, track, trackAsync } from './telemetry';
 import type { AgentState, CommentData, DmResult, Lead, PostData, Product, ReadMeta, RunMode, Settings, Subreddit } from './types';
 
-class Stop extends Error {}
+class Stop extends Error {
+  constructor(public reason: 'user_stopped' | 'rate_limit' | 'captcha' | 'consecutive_fails' = 'user_stopped') {
+    super(reason);
+  }
+}
 let stopFlag = false;
 let running = false;
 let tabId: number | null = null;
@@ -164,6 +169,7 @@ async function ingest(
   const results = await scoreItems(product, fresh);
   await bump('scanned', fresh.length);
   const contacted = await getContacted();
+  let leadsAdded = 0;
   for (const r of results) {
     out.set(r.id, r);
     const e = fresh.find((x) => x.id === r.id);
@@ -185,10 +191,12 @@ async function ingest(
       createdAt: Date.now(),
     });
     if (!existing) {
+      leadsAdded++;
       await bump('leads');
       store.log('ok', `Lead u/${e.author} · fit ${r.fit} · ${r.reason}`);
     }
   }
+  track('agent_leads_scored', { scanned_count: fresh.length, leads_added_count: leadsAdded, min_fit: s.minFit });
   return out;
 }
 
@@ -206,6 +214,7 @@ let upvotesThisSession = 0;
 async function maybeUpvote(s: Settings, scope: 'post' | 'comment', permalink: string) {
   if (!s.upvotes || upvotesThisSession >= s.maxUpvotesPerSession) return;
   const r = await cmd<{ ok: boolean; already?: boolean }>({ cmd: 'upvote', scope, permalink }, 30_000);
+  track('agent_upvote_performed', { scope, ok: !!r?.ok, already: !!r?.already });
   if (r?.ok && !r.already) {
     upvotesThisSession++;
     await bump('upvotes');
@@ -218,6 +227,12 @@ async function logRead(post: PostData, meta: ReadMeta | undefined, outcome: 'dra
   const log = await store.get('readLog');
   log.unshift({ id: post.id, at: Date.now(), subreddit: post.subreddit, title: post.title.slice(0, 120), seconds: meta?.seconds ?? 0, commentsSeen: meta?.commentsSeen ?? 0, outcome, why: why.slice(0, 200) });
   await store.set('readLog', log.slice(0, 400));
+  track('agent_comment_considered', {
+    subreddit: post.subreddit,
+    outcome,
+    comments_seen_count: meta?.commentsSeen ?? 0,
+    read_seconds: meta?.seconds ?? 0,
+  });
 }
 
 /**
@@ -257,6 +272,7 @@ async function considerReply(product: Product, s: Settings, post: PostData, comm
 
 /** focus "leads": the original lead-hunting pass (opens the 2 strongest people). "comments": the reader brain, which opens the threads we could actually help in. */
 async function visitSubreddit(product: Product, s: Settings, sub: Subreddit, focus: 'leads' | 'comments' = 'leads') {
+  const subStart = Date.now();
   await upd({ phase: 'browsing', subreddit: sub.name });
   store.log('info', `Browsing r/${sub.name}`);
   await hud(`🕊 Browsing <b>r/${sub.name}</b>`);
@@ -269,6 +285,7 @@ async function visitSubreddit(product: Product, s: Settings, sub: Subreddit, foc
   store.log('info', `Read ${posts.length} posts in r/${sub.name}`);
   if (!posts.length) {
     store.log('warn', `No posts could be read in r/${sub.name} — Reddit's DOM may have changed or the page didn't load.`);
+    track('agent_subreddit_visited', { subreddit: sub.name, focus, posts_read_count: 0, threads_opened_count: 0, duration_ms: Date.now() - subStart });
     return;
   }
 
@@ -298,12 +315,24 @@ async function visitSubreddit(product: Product, s: Settings, sub: Subreddit, foc
   const queue: { p: PostData; r: ScoreResult | undefined; wander?: boolean }[] = [...ranked];
   if (wander) queue.splice(Math.floor(Math.random() * (queue.length + 1)), 0, { p: wander, r: undefined, wander: true });
 
+  let threadsOpened = 0;
   for (const { p, r, wander: onlyRead } of queue) {
     check();
     await upd({ phase: onlyRead ? 'reading (just curious)' : 'reading post' });
     await hud(`🕊 Reading <b>${p.title.slice(0, 40)}…</b>`);
     await clickNav(p.permalink, 'https://www.reddit.com' + p.permalink);
     const rp = await cmd<{ post: PostData | null; comments: CommentData[]; meta?: ReadMeta }>({ cmd: 'readPost', deep: s.readerComments || focus === 'comments', me: s.myUsername }, 360_000);
+    threadsOpened++;
+    track('agent_thread_opened', {
+      subreddit: p.subreddit || sub.name,
+      is_wander: !!onlyRead,
+      comments_seen_count: rp.meta?.commentsSeen ?? 0,
+      comments_total_count: rp.meta?.commentsTotal ?? 0,
+      read_seconds: rp.meta?.seconds ?? 0,
+      locked: !!rp.meta?.locked,
+      archived: !!rp.meta?.archived,
+      removed: !!rp.meta?.removed,
+    });
     const post = rp.post ?? p;
     if (onlyRead || !r) {
       await logRead(post, rp.meta, 'read-only', 'read out of curiosity');
@@ -323,6 +352,13 @@ async function visitSubreddit(product: Product, s: Settings, sub: Subreddit, foc
     const best = [...cr.entries()].filter(([, v]) => v.fit >= 80 && v.dm_ok).slice(0, 2);
     for (const [id] of best) await maybeUpvote(s, 'comment', id);
   }
+  track('agent_subreddit_visited', {
+    subreddit: sub.name,
+    focus,
+    posts_read_count: posts.length,
+    threads_opened_count: threadsOpened,
+    duration_ms: Date.now() - subStart,
+  });
 }
 
 // ---------------------------------------------------------------- DMs
@@ -338,20 +374,39 @@ async function prepareQueued(product: Product, s: Settings, max: number) {
       message = useAi ? await writeDm(product, l, s) : renderTemplate((templates[0] ?? store.DEFAULT_TEMPLATE).body, l);
     } catch (e) {
       store.log('warn', `Could not write DM for u/${l.username}: ${(e as Error).message}`);
+      trackAsync('agent_dm_drafted', async ({ hashUser }) => ({
+        ok: false,
+        dm_mode: useAi ? 'ai' : 'template',
+        lead_hash: await hashUser(l.username),
+        ...classifyError(e),
+      }));
       continue;
     }
     if (!message) continue;
     // Every message waits for approval, whoever wrote it (AI, template, page scan, import).
     await patchLead(l.username, { message, status: WRITTEN_STATUS });
+    trackAsync('agent_dm_drafted', async ({ hashUser }) => ({
+      ok: true,
+      dm_mode: useAi ? 'ai' : 'template',
+      message_len: message.length,
+      lead_hash: await hashUser(l.username),
+    }));
     store.log('info', `Draft waiting for your approval: u/${l.username}`);
   }
 }
 
 let consecutiveFails = 0;
 async function sendDm(lead: Lead): Promise<void> {
+  const started = Date.now();
   if ((await getContacted()).has(lead.username.toLowerCase())) {
     store.log('warn', `Skipped u/${lead.username}: already messaged before.`);
     await patchLead(lead.username, { status: 'skipped', error: 'Already messaged before' });
+    trackAsync('agent_dm_sent', async ({ hashUser }) => ({
+      ok: false,
+      code: 'already_contacted',
+      lead_hash: await hashUser(lead.username),
+      duration_ms: Date.now() - started,
+    }));
     return;
   }
   await upd({ phase: 'messaging', subreddit: '' });
@@ -371,25 +426,41 @@ async function sendDm(lead: Lead): Promise<void> {
     await recordDm();
     await bump('dms');
     store.log('ok', `Sent DM to u/${lead.username}`);
+    trackAsync('agent_dm_sent', async ({ hashUser }) => ({
+      ok: true,
+      lead_hash: await hashUser(lead.username),
+      message_len: lead.message?.length ?? 0,
+      subreddit: lead.subreddit,
+      duration_ms: Date.now() - started,
+    }));
     return;
   }
   await bump('errors');
   await patchLead(lead.username, { status: res.code === 'blocked' ? 'skipped' : 'failed', error: res.error ?? res.code });
   store.log('error', `DM to u/${lead.username} failed: ${res.error ?? res.code}`);
+  trackAsync('agent_dm_sent', async ({ hashUser }) => ({
+    ok: false,
+    lead_hash: await hashUser(lead.username),
+    code: res.code ?? 'unknown',
+    subreddit: lead.subreddit,
+    duration_ms: Date.now() - started,
+    error_kind: res.code ?? 'unknown',
+    error_message: res.error,
+  }));
   if (res.code === 'rate-limit') {
     await pauseFor(6 * 3_600_000, 'Reddit is rate limiting DMs');
     store.log('warn', 'Reddit is rate limiting DMs. Paused DMs for 6 hours.');
-    throw new Stop();
+    throw new Stop('rate_limit');
   }
   if (res.code === 'captcha') {
     await pauseFor(24 * 3_600_000, 'Reddit showed a captcha. Solve it in the Pigeon window first');
     store.log('warn', 'Captcha shown. Paused for 24h — solve it manually in the Pigeon window, then resume.');
-    throw new Stop();
+    throw new Stop('captcha');
   }
   if (res.code !== 'blocked' && ++consecutiveFails >= 3) {
     await pauseFor(3_600_000, 'Three DMs failed in a row. Reddit\u2019s chat may have changed');
     store.log('warn', 'DM flow failed 3 times in a row — Reddit’s chat UI may have changed. Stopping. Check the log.');
-    throw new Stop();
+    throw new Stop('consecutive_fails');
   }
 }
 
@@ -491,18 +562,28 @@ export async function startAgent(mode: RunMode): Promise<{ ok: boolean; error?: 
   upvotesThisSession = 0;
   oppDrafts = 0;
   consecutiveFails = 0;
-  state = { ...store.EMPTY_AGENT, running: true, mode, phase: 'starting', startedAt: Date.now() };
+  const startedAt = Date.now();
+  state = { ...store.EMPTY_AGENT, running: true, mode, phase: 'starting', startedAt };
   await store.set('agent', state);
   keepalive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 10_000);
   store.log('info', `Session started (${mode})`);
+  track('agent_session_started', { mode });
 
   (async () => {
+    let ok = true;
+    let stopReason: string = 'completed';
+    let errInfo: Record<string, unknown> = {};
     try {
       await runSession(mode);
       store.log('ok', 'Session finished');
     } catch (e) {
-      if (e instanceof Stop) store.log('info', 'Stopped');
-      else {
+      if (e instanceof Stop) {
+        stopReason = e.reason;
+        store.log('info', 'Stopped');
+      } else {
+        ok = false;
+        stopReason = 'error';
+        errInfo = classifyError(e);
         const m = (e as Error).message ?? String(e);
         store.log('error', m);
         await bump('errors');
@@ -513,7 +594,21 @@ export async function startAgent(mode: RunMode): Promise<{ ok: boolean; error?: 
       keepalive = null;
       await hud('').catch(() => {});
       running = false;
+      const stats = { ...state.stats };
       await upd({ running: false, phase: 'idle', subreddit: '' });
+      track('agent_session_finished', {
+        mode,
+        ok,
+        stop_reason: stopReason,
+        duration_ms: Date.now() - startedAt,
+        scanned_count: stats.scanned,
+        leads_count: stats.leads,
+        upvotes_count: stats.upvotes,
+        dms_count: stats.dms,
+        errors_count: stats.errors,
+        comments_drafted_count: oppDrafts,
+        ...errInfo,
+      });
     }
   })();
   return { ok: true };
@@ -556,6 +651,7 @@ export async function sendLeadNow(username: string) {
 
 export async function postOpportunity(id: string) {
   return exclusive('Post comment', async () => {
+    const started = Date.now();
     const opps = await store.get('opportunities');
     const o = opps.find((x) => x.id === id);
     if (!o) throw new Error('Opportunity not found');
@@ -564,6 +660,13 @@ export async function postOpportunity(id: string) {
     await hud(`🕊 Commenting in <b>r/${o.subreddit}</b>`);
     const r = await cmd<{ ok: boolean; error?: string }>({ cmd: 'postComment', text: o.draft }, 180_000);
     await store.set('opportunities', (await store.get('opportunities')).map((x) => (x.id === id ? { ...x, status: r.ok ? 'posted' : 'failed' } : x)));
+    track('agent_comment_posted', {
+      ok: !!r.ok,
+      subreddit: o.subreddit,
+      draft_len: o.draft.length,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Comment failed')),
+    });
     if (!r.ok) throw new Error(r.error ?? 'Comment failed');
     store.log('ok', `Comment posted in r/${o.subreddit}`);
   });
@@ -584,6 +687,7 @@ export async function postWarmupItem(id: string) {
 
 export async function checkReplies() {
   return exclusive('Check replies', async () => {
+    const started = Date.now();
     await navigate('https://www.reddit.com/chat');
     await wait(3000);
     const r = await cmd<{ rooms: { text: string; unread: boolean }[] }>({ cmd: 'scanInbox' }, 30_000);
@@ -598,33 +702,57 @@ export async function checkReplies() {
       }
     }
     store.log('info', `Checked chats: ${r.rooms?.length ?? 0} rooms, ${n} new repl${n === 1 ? 'y' : 'ies'} (experimental detection)`);
+    track('agent_replies_checked', {
+      ok: true,
+      rooms_count: r.rooms?.length ?? 0,
+      replies_count: n,
+      duration_ms: Date.now() - started,
+    });
     return n;
   });
 }
 
 /** "Page DMer": scan whatever Reddit page is open in the active tab and queue the people on it. */
 export async function scanActivePage(skipScoring: boolean): Promise<{ added: number }> {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!tab?.id || !/reddit\.com/.test(tab.url ?? '')) throw new Error('Open a Reddit page in the active tab first.');
-  const res: any = await chrome.tabs.sendMessage(tab.id, { target: 'page', cmd: 'scanPage' });
-  const items: { username: string; subreddit: string; postUrl: string; postTitle: string; snippet: string }[] = res?.items ?? [];
-  const s = await getSettings();
-  let added = 0;
-  if (skipScoring) {
-    for (const it of items) {
-      if (it.username.toLowerCase() === s.myUsername.toLowerCase() || (await isKnown(it.username))) continue;
-      await putLead({ ...it, fit: 50, intent: 'unscored', reason: 'Added from page scan', status: 'queued', source: 'page', createdAt: Date.now() });
-      added++;
+  const started = Date.now();
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab?.id || !/reddit\.com/.test(tab.url ?? '')) throw new Error('Open a Reddit page in the active tab first.');
+    const res: any = await chrome.tabs.sendMessage(tab.id, { target: 'page', cmd: 'scanPage' });
+    const items: { username: string; subreddit: string; postUrl: string; postTitle: string; snippet: string }[] = res?.items ?? [];
+    const s = await getSettings();
+    let added = 0;
+    if (skipScoring) {
+      for (const it of items) {
+        if (it.username.toLowerCase() === s.myUsername.toLowerCase() || (await isKnown(it.username))) continue;
+        await putLead({ ...it, fit: 50, intent: 'unscored', reason: 'Added from page scan', status: 'queued', source: 'page', createdAt: Date.now() });
+        added++;
+      }
+    } else {
+      const product = await store.get('product');
+      if (!product) throw new Error('Set up your product first, or tick "skip AI scoring".');
+      const before = (await listLeads()).length;
+      await ingest(product, s, items.map((it) => ({ id: it.postUrl + it.username, kind: 'post' as const, author: it.username, subreddit: it.subreddit, title: it.postTitle, text: it.snippet, postUrl: it.postUrl, postTitle: it.postTitle, source: 'page' as const })));
+      added = (await listLeads()).length - before;
     }
-  } else {
-    const product = await store.get('product');
-    if (!product) throw new Error('Set up your product first, or tick "skip AI scoring".');
-    const before = (await listLeads()).length;
-    await ingest(product, s, items.map((it) => ({ id: it.postUrl + it.username, kind: 'post' as const, author: it.username, subreddit: it.subreddit, title: it.postTitle, text: it.snippet, postUrl: it.postUrl, postTitle: it.postTitle, source: 'page' as const })));
-    added = (await listLeads()).length - before;
+    store.log('ok', `Page scan: ${items.length} people seen, ${added} added to queue`);
+    track('agent_page_scanned', {
+      ok: true,
+      skip_scoring: skipScoring,
+      seen_count: items.length,
+      added_count: added,
+      duration_ms: Date.now() - started,
+    });
+    return { added };
+  } catch (e) {
+    track('agent_page_scanned', {
+      ok: false,
+      skip_scoring: skipScoring,
+      duration_ms: Date.now() - started,
+      ...classifyError(e),
+    });
+    throw e;
   }
-  store.log('ok', `Page scan: ${items.length} people seen, ${added} added to queue`);
-  return { added };
 }
 
 export async function scheduledTick() {
@@ -639,6 +767,7 @@ export async function scheduledTick() {
       if (d.sessions >= w.plan.sessionsPerDay) return;
       await store.patchDaily({ sessions: d.sessions + 1 });
       store.log('info', `Scheduled warm-up session ${d.sessions + 1}/${w.plan.sessionsPerDay} (day ${st.day}, ${st.phase.name})`);
+      track('scheduled_tick_triggered', { kind: 'warmup', session_num: d.sessions + 1, day: st.day });
       await startAgent('warmup');
       return;
     }
@@ -648,5 +777,6 @@ export async function scheduledTick() {
   if (d.sessions >= s.sessionsPerDay || d.pausedUntil > Date.now()) return;
   await store.patchDaily({ sessions: d.sessions + 1 });
   store.log('info', `Scheduled session ${d.sessions + 1}/${s.sessionsPerDay}`);
+  track('scheduled_tick_triggered', { kind: 'autopilot', session_num: d.sessions + 1 });
   await startAgent('full');
 }

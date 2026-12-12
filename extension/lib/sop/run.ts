@@ -3,6 +3,7 @@
 import * as store from '../storage';
 import { getSettings } from '../storage';
 import { clamp, lognormal, rand } from '../rand';
+import { classifyError, track } from '../telemetry';
 import type { AgentState, PostData, WarmupCounts, WarmupDaily, WarmupItem, WarmupState } from '../types';
 import { draftWarmupComment, draftWarmupPost, fetchKarma, fetchRules, pickTargets, type WriteCtx } from './compile';
 import { emptyQuota, lastDay, localDate, pickSub, planStatus, remainingOf, rollTargets, subsForToday, type PlanStatus, type SubTarget } from './plan';
@@ -81,15 +82,31 @@ export async function publishItem(io: Io, item: WarmupItem): Promise<{ ok: boole
 
 /** Publish and book the result: used by auto mode and by the Approve button. */
 export async function commitItem(io: Io, item: WarmupItem): Promise<boolean> {
+  const started = Date.now();
   const res = await publishItem(io, item);
   const items = await store.get('warmupItems');
   await store.set('warmupItems', items.map((i) => (i.id === item.id ? { ...i, status: res.ok ? 'posted' : 'failed', error: res.ok ? undefined : res.error } : i)));
   if (res.ok) {
     await addDone(item.kind);
     store.log('ok', item.kind === 'comment' ? `Comment posted in r/${item.subreddit}` : `Post published in r/${item.subreddit}: ${item.title?.slice(0, 60)}`);
+    track('warmup_item_published', {
+      kind: item.kind,
+      ok: true,
+      subreddit: item.subreddit,
+      body_len: item.body.length,
+      duration_ms: Date.now() - started,
+    });
   } else {
     await io.bump('errors');
     store.log('error', `${item.kind === 'comment' ? 'Comment' : 'Post'} in r/${item.subreddit} failed: ${res.error}`);
+    track('warmup_item_published', {
+      kind: item.kind,
+      ok: false,
+      subreddit: item.subreddit,
+      body_len: item.body.length,
+      duration_ms: Date.now() - started,
+      ...classifyError(res.error ?? 'Failed'),
+    });
   }
   return res.ok;
 }
@@ -141,6 +158,7 @@ async function visit(io: Io, run: Run, sub: SubTarget) {
   // join
   if (can('join') && !run.joined.has(sub.name.toLowerCase()) && (await left(run)).join > 0) {
     const r = await io.cmd<{ ok: boolean; already?: boolean }>({ cmd: 'join' }, 60_000);
+    track('warmup_subreddit_joined', { subreddit: sub.name, ok: !!r?.ok, already: !!r?.already });
     if (r?.ok) {
       run.joined.add(sub.name.toLowerCase());
       await store.set('warmupJoined', [...run.joined]);
@@ -203,6 +221,7 @@ async function visit(io: Io, run: Run, sub: SubTarget) {
     const d = await draftWarmupComment(ctx, { title: post.title, body: post.body }, (rp.comments ?? []).map((c) => c.text), await rulesFor(run, sub.name));
     if (!d.comment) { store.log('info', `Nothing real to add on "${p.title.slice(0, 50)}": skipped`); continue; }
     const item = await enqueue({ kind: 'comment', subreddit: sub.name, postUrl: 'https://www.reddit.com' + p.permalink, postTitle: p.title, body: d.comment, why: d.why });
+    track('warmup_item_drafted', { kind: 'comment', subreddit: sub.name, approval: run.approval, body_len: d.comment.length });
     if (run.approval === 'auto') {
       await gap(io, 4000);
       await commitItem(io, item);
@@ -216,6 +235,7 @@ async function visit(io: Io, run: Run, sub: SubTarget) {
       if (d.title && d.body) {
         run.postedThisSession++;
         const item = await enqueue({ kind: 'post', subreddit: sub.name, title: d.title, body: d.body, why: d.why });
+        track('warmup_item_drafted', { kind: 'post', subreddit: sub.name, approval: run.approval, body_len: d.body.length, title_len: d.title.length });
         if (run.approval === 'auto') await commitItem(io, item);
         else store.log('info', `Post drafted for approval in r/${sub.name}: ${d.title.slice(0, 60)}`);
       }
@@ -241,6 +261,13 @@ export async function runWarmup(io: Io, sessionMinutes: number): Promise<void> {
   if (st.held) store.log('warn', st.held);
   await ensureDaily(st, karma);
   store.log('info', `Warm-up day ${st.day} · phase "${st.phase.name}"`);
+  const sessionStart = Date.now();
+  track('warmup_session_started', {
+    day: st.day,
+    phase_name: st.phase.name,
+    karma_known: karma !== null,
+    karma_held: !!st.held,
+  });
 
   const product = await store.get('product');
   const icp = (await store.get('subreddits')).filter((x) => x.enabled).map((x) => x.name);
@@ -256,34 +283,56 @@ export async function runWarmup(io: Io, sessionMinutes: number): Promise<void> {
 
   const busy = (c: WarmupCounts) => c.browse + c.upvote + c.comment + c.post + c.join > 0;
   let dmDone = st.phase.quota.dm <= 0;
-  while (Date.now() < end) {
-    io.check();
-    let l = await left(run);
-    let pool = subsForToday(plan, st.day, l, icp);
-    // joining is only still "to do" if some eligible subreddit hasn't been joined yet
-    if (l.join > 0 && !pool.some((p) => p.actions.includes('join') && !run.joined.has(p.name.toLowerCase()))) {
-      l = { ...l, join: 0 };
-      pool = subsForToday(plan, st.day, l, icp);
-    }
-    if (busy(l)) {
-      const sub = pickSub(pool, visited);
-      if (!sub) {
-        store.log('warn', 'No subreddit to warm up in. The plan names none yet, and no ICP subreddits are enabled (Setup tab).');
+  let ok = true;
+  let errInfo: Record<string, unknown> = {};
+  try {
+    while (Date.now() < end) {
+      io.check();
+      let l = await left(run);
+      let pool = subsForToday(plan, st.day, l, icp);
+      // joining is only still "to do" if some eligible subreddit hasn't been joined yet
+      if (l.join > 0 && !pool.some((p) => p.actions.includes('join') && !run.joined.has(p.name.toLowerCase()))) {
+        l = { ...l, join: 0 };
+        pool = subsForToday(plan, st.day, l, icp);
+      }
+      if (busy(l)) {
+        const sub = pickSub(pool, visited);
+        if (!sub) {
+          store.log('warn', 'No subreddit to warm up in. The plan names none yet, and no ICP subreddits are enabled (Setup tab).');
+          break;
+        }
+        visited.set(sub.name.toLowerCase(), Date.now());
+        await visit(io, run, sub);
+      }
+      if (!dmDone) dmDone = await io.dm();
+      let l2 = await left(run);
+      if (l2.join > 0 && !subsForToday(plan, st.day, l2, icp).some((p) => p.actions.includes('join') && !run.joined.has(p.name.toLowerCase()))) l2 = { ...l2, join: 0 };
+      if (!busy(l2) && dmDone) {
+        const d = await store.get('warmupDaily');
+        const waiting = (await store.get('warmupItems')).filter((i) => i.status === 'pending').length;
+        store.log('ok', `Today's warm-up is done${d ? ` (${Math.round(d.done.upvote)} upvotes, ${d.done.comment} comments, ${d.done.post} posts, ${d.done.join} joins)` : ''}${waiting ? `; ${waiting} draft${waiting === 1 ? '' : 's'} waiting for your approval` : ''}.`);
         break;
       }
-      visited.set(sub.name.toLowerCase(), Date.now());
-      await visit(io, run, sub);
+      await io.upd({ phase: 'warm-up: pausing', subreddit: '' });
+      await gap(io, 9_000);
     }
-    if (!dmDone) dmDone = await io.dm();
-    let l2 = await left(run);
-    if (l2.join > 0 && !subsForToday(plan, st.day, l2, icp).some((p) => p.actions.includes('join') && !run.joined.has(p.name.toLowerCase()))) l2 = { ...l2, join: 0 };
-    if (!busy(l2) && dmDone) {
-      const d = await store.get('warmupDaily');
-      const waiting = (await store.get('warmupItems')).filter((i) => i.status === 'pending').length;
-      store.log('ok', `Today's warm-up is done${d ? ` (${Math.round(d.done.upvote)} upvotes, ${d.done.comment} comments, ${d.done.post} posts, ${d.done.join} joins)` : ''}${waiting ? `; ${waiting} draft${waiting === 1 ? '' : 's'} waiting for your approval` : ''}.`);
-      break;
-    }
-    await io.upd({ phase: 'warm-up: pausing', subreddit: '' });
-    await gap(io, 9_000);
+  } catch (e) {
+    ok = false;
+    errInfo = classifyError(e);
+    throw e;
+  } finally {
+    const d = await store.get('warmupDaily').catch(() => null);
+    track('warmup_session_finished', {
+      day: st.day,
+      phase_name: st.phase.name,
+      duration_ms: Date.now() - sessionStart,
+      browse_done: d ? Math.round(d.done.browse) : 0,
+      upvote_done: d?.done.upvote ?? 0,
+      comment_done: d?.done.comment ?? 0,
+      post_done: d?.done.post ?? 0,
+      join_done: d?.done.join ?? 0,
+      ok,
+      ...errInfo,
+    });
   }
 }

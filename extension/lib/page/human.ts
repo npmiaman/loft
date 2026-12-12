@@ -8,6 +8,18 @@ let aborted = false;
 export const setAborted = (v: boolean) => (aborted = v);
 export const isAborted = () => aborted;
 
+let activityHook: ((kind: 'scroll' | 'click' | 'hover') => void) | null = null;
+export const setActivityHook = (fn: ((kind: 'scroll' | 'click' | 'hover') => void) | null) => {
+  activityHook = fn;
+};
+export const emitActivity = (kind: 'scroll' | 'click' | 'hover') => {
+  try {
+    activityHook?.(kind);
+  } catch {
+    // ignore
+  }
+};
+
 import { clamp, gauss, lognormal, rand } from '../rand';
 import { persona, t, tempo } from './persona';
 export { clamp, gauss, lognormal, rand };
@@ -62,6 +74,7 @@ async function animateScroll(delta: number, dur: number, ease: (x: number) => nu
  * others; irregular flick sizes, easings and gaps; the odd long pause and small scroll-back.
  */
 export async function smoothScrollBy(dy: number): Promise<void> {
+  emitActivity('scroll');
   const dir = Math.sign(dy) || 1;
   let remaining = Math.abs(dy);
   const speed = persona.scrollSpeed / Math.max(0.6, tempo());

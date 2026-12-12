@@ -3,6 +3,7 @@ import { compilePlan, MAX_SOP_CHARS, revisePlan } from '../../../lib/sop/compile
 import { ACCEPT, extractFile } from '../../../lib/sop/extract';
 import { accountDay, CEILING, describeQuota, lastDay, planStatus, QUOTA_KEYS, startedAtForDay, localDate } from '../../../lib/sop/plan';
 import { DEFAULT_SETTINGS, EMPTY_AGENT, EMPTY_WARMUP } from '../../../lib/storage';
+import { classifyError, track } from '../../../lib/telemetry';
 import { useStore } from '../../../lib/useStore';
 import type { SopDoc, WarmupPhase, WarmupPlan, WarmupQuota } from '../../../lib/types';
 import { Field, Notice, Toggle, send, useConfirm } from '../ui';
@@ -60,6 +61,7 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
     if (!text) return;
     const n = w.docs.filter((d) => d.via === 'pasted').length + 1;
     set({ docs: [...w.docs, { id: String(Date.now()), name: `Pasted text ${n}`, via: 'pasted', chars: text.length, text: text.slice(0, KEEP_CHARS), addedAt: Date.now() }] });
+    track('sop_text_pasted', { chars_count: text.length });
     setPaste('');
   };
 
@@ -70,13 +72,24 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
   const build = async () => {
     setErrs([]);
     setMsg('');
+    const started = Date.now();
+    track('warmup_plan_build_started', { docs_count: w.docs.length, total_chars: total, has_extra: !!extra.trim() });
     try {
       setBusy('Reading your SOP and building the plan…');
-      const { plan: p } = await compilePlan(w.docs, extra, product);
+      const { plan: p, truncated } = await compilePlan(w.docs, extra, product);
       await setW({ ...w, plan: p, startedAt: w.startedAt || Date.now() });
       setMsg('Plan built. Check the numbers and assumptions below before you turn it on.');
+      track('warmup_plan_build_finished', {
+        ok: true,
+        phases_count: p.phases.length,
+        subreddits_count: p.subreddits.length,
+        manual_steps_count: p.manualSteps.length,
+        truncated,
+        duration_ms: Date.now() - started,
+      });
     } catch (e) {
       setErrs([(e as Error).message]);
+      track('warmup_plan_build_finished', { ok: false, duration_ms: Date.now() - started, ...classifyError(e) });
     } finally {
       setBusy('');
     }
@@ -84,12 +97,16 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
 
   const revise = async () => {
     if (!plan || !tweak.trim()) return;
+    const started = Date.now();
+    const len = tweak.trim().length;
     try {
       setBusy('Updating the plan…');
       await setW({ ...w, plan: await revisePlan(plan, tweak) });
       setTweak('');
+      track('warmup_plan_revised', { ok: true, instruction_len: len, duration_ms: Date.now() - started });
     } catch (e) {
       setErrs([(e as Error).message]);
+      track('warmup_plan_revised', { ok: false, instruction_len: len, duration_ms: Date.now() - started, ...classifyError(e) });
     } finally {
       setBusy('');
     }
@@ -105,8 +122,12 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
   // ---------------------------------------------------------------- running
   const run = async () => {
     setMsg('');
+    track('warmup_session_start_clicked');
     const r = await send({ type: 'agent:start', mode: 'warmup' });
-    if (!r.ok) setMsg(r.error ?? 'Could not start');
+    if (!r.ok) {
+      setMsg(r.error ?? 'Could not start');
+      track('warmup_session_start_failed', { ...classifyError(r.error ?? 'Could not start') });
+    }
   };
   const pending = items.filter((i) => i.status === 'pending' || i.status === 'failed');
   const missingKey = !settings.deepseekKey;
@@ -151,9 +172,9 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
                 <div className="mut small">{d.via} · {d.chars.toLocaleString()} characters{d.note ? ` · ${d.note}` : ''}</div>
               </div>
               <button className="btn sm" onClick={() => setOpen(open === d.id ? '' : d.id)}>{open === d.id ? 'Hide' : 'View / fix'}</button>
-              <button className="btn sm" onClick={() => set({ docs: w.docs.filter((x: SopDoc) => x.id !== d.id) })}>Remove</button>
+              <button className="btn sm" onClick={() => { track('sop_doc_removed', { via: d.via }); set({ docs: w.docs.filter((x: SopDoc) => x.id !== d.id) }); }}>Remove</button>
             </div>
-            {open === d.id && <textarea className="tall" aria-label={`Text of ${d.name}`} value={d.text} onChange={(e) => editDoc(d.id, e.target.value)} />}
+            {open === d.id && <textarea className="tall" aria-label={`Text of ${d.name}`} value={d.text} onChange={(e) => editDoc(d.id, e.target.value)} onBlur={() => track('sop_doc_edited', { via: d.via, chars_count: d.chars })} />}
           </div>
         ))}
 
@@ -181,9 +202,9 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
 
             <div className="row small my-8">
               <b>Today is day</b>
-              <input className="w-64" aria-label="Account day" type="number" min={1} value={w.startedAt ? accountDay(w.startedAt) : 1} onChange={(e) => set({ startedAt: startedAtForDay(Number(e.target.value) || 1) })} />
+              <input className="w-64" aria-label="Account day" type="number" min={1} value={w.startedAt ? accountDay(w.startedAt) : 1} onChange={(e) => set({ startedAt: startedAtForDay(Number(e.target.value) || 1) })} onBlur={() => track('warmup_plan_edited', { field: 'account_day' })} />
               <span className="mut">of {lastDay(plan)}. Set it if the account is already part-way through.</span>
-              <button className="btn sm" onClick={() => set({ startedAt: Date.now() })}>Restart plan from day 1</button>
+              <button className="btn sm" onClick={() => { track('warmup_plan_edited', { field: 'restart' }); set({ startedAt: Date.now() }); }}>Restart plan from day 1</button>
             </div>
 
             {plan.phases.map((p, i) => {
@@ -196,7 +217,7 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
                   <div className="qgrid">
                     {QUOTA_KEYS.map((k) => (
                       <label key={k}>{LABEL[k]}
-                        <input type="number" min={0} max={CEILING[k]} value={p.quota[k]} onChange={(e) => setQuota(i, k, Number(e.target.value))} />
+                        <input type="number" min={0} max={CEILING[k]} value={p.quota[k]} onChange={(e) => setQuota(i, k, Number(e.target.value))} onBlur={() => track('warmup_plan_edited', { field: `quota_${k}`, value: p.quota[k] })} />
                       </label>
                     ))}
                   </div>
@@ -213,13 +234,13 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
               <div key={s.name} className="small sub-line">
                 <b>r/{s.name}</b> <span className="mut">from day {s.fromDay} · {s.actions.length ? s.actions.join(', ') : 'anything the phase allows'}</span>
                 {s.notes && <div className="mut">{s.notes}</div>}
-                <button className="btn sm" onClick={() => editPlan({ subreddits: plan.subreddits.filter((x) => x.name !== s.name) })}>Remove</button>
+                <button className="btn sm" onClick={() => { track('warmup_plan_edited', { field: 'sub_removed' }); editPlan({ subreddits: plan.subreddits.filter((x) => x.name !== s.name) }); }}>Remove</button>
               </div>
             ))}
-            <Field label="Voice" hint="How comments and posts should sound"><textarea value={plan.voice} onChange={(e) => editPlan({ voice: e.target.value })} /></Field>
-            <Field label="Rules to obey" hint="One per line. Passed to every draft."><textarea value={plan.rules.join('\n')} onChange={(e) => editPlan({ rules: lines(e.target.value) })} /></Field>
-            <Field label="Never do" hint="One per line"><textarea value={plan.avoid.join('\n')} onChange={(e) => editPlan({ avoid: lines(e.target.value) })} /></Field>
-            <Field label="Sessions per day"><input type="number" min={1} max={6} value={plan.sessionsPerDay} onChange={(e) => editPlan({ sessionsPerDay: Math.min(6, Math.max(1, Number(e.target.value) || 1)) })} /></Field>
+            <Field label="Voice" hint="How comments and posts should sound"><textarea value={plan.voice} onChange={(e) => editPlan({ voice: e.target.value })} onBlur={() => track('warmup_plan_edited', { field: 'voice' })} /></Field>
+            <Field label="Rules to obey" hint="One per line. Passed to every draft."><textarea value={plan.rules.join('\n')} onChange={(e) => editPlan({ rules: lines(e.target.value) })} onBlur={() => track('warmup_plan_edited', { field: 'rules' })} /></Field>
+            <Field label="Never do" hint="One per line"><textarea value={plan.avoid.join('\n')} onChange={(e) => editPlan({ avoid: lines(e.target.value) })} onBlur={() => track('warmup_plan_edited', { field: 'avoid' })} /></Field>
+            <Field label="Sessions per day"><input type="number" min={1} max={6} value={plan.sessionsPerDay} onChange={(e) => editPlan({ sessionsPerDay: Math.min(6, Math.max(1, Number(e.target.value) || 1)) })} onBlur={() => track('warmup_plan_edited', { field: 'sessionsPerDay', value: plan.sessionsPerDay })} /></Field>
             {plan.manualSteps.length > 0 && (
               <Notice kind="info"><b>Do these yourself: Pigeon can't</b><ul className="tight">{plan.manualSteps.map((x, i) => <li key={i}>{x}</li>)}</ul></Notice>
             )}
@@ -250,12 +271,12 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
               </div>
             )}
             <Field label="Comments and posts">
-              <select value={w.approval} onChange={(e) => set({ approval: e.target.value as 'review' | 'auto' })}>
+              <select value={w.approval} onChange={(e) => { const v = e.target.value as 'review' | 'auto'; track('warmup_plan_edited', { field: 'approval', value: v }); set({ approval: v }); }}>
                 <option value="review">Wait for my approval in Review (recommended)</option>
                 <option value="auto">Post automatically</option>
               </select>
             </Field>
-            <Toggle checked={w.enabled} onChange={(v) => set({ enabled: v, startedAt: v && !w.startedAt ? Date.now() : w.startedAt })} label="Run the plan automatically" hint={`${plan.sessionsPerDay} session${plan.sessionsPerDay === 1 ? '' : 's'} a day inside your active hours while the plan is in progress. While it runs, DMs follow the plan's allowance instead of the DM ramp, and the plan controls scheduling. The browser must stay open.`} />
+            <Toggle checked={w.enabled} onChange={(v) => { track('warmup_plan_edited', { field: 'enabled', value: v }); set({ enabled: v, startedAt: v && !w.startedAt ? Date.now() : w.startedAt }); }} label="Run the plan automatically" hint={`${plan.sessionsPerDay} session${plan.sessionsPerDay === 1 ? '' : 's'} a day inside your active hours while the plan is in progress. While it runs, DMs follow the plan's allowance instead of the DM ramp, and the plan controls scheduling. The browser must stay open.`} />
             <div className="row">
               {!agent.running ? (
                 <button className="btn pri" disabled={missingKey || status?.state === 'complete'} onClick={run}>Run a warm-up session now</button>
@@ -288,12 +309,22 @@ export function WarmupDrafts({ kind }: { kind: 'comment' | 'post' }) {
       title: `Posting in r/${it.subreddit}`,
       body: <><div className="mut small mb-4">{it.kind === 'post' ? `New post: "${it.title ?? ''}"` : `Comment on "${it.postTitle ?? ''}"`}</div><div className="preview">{it.body}</div></>,
       confirm: it.kind === 'post' ? 'Post it' : 'Post comment',
+      telemetryName: it.kind === 'post' ? 'post_warmup_post' : 'post_warmup_comment',
     });
+    track('warmup_item_post_clicked', { kind: it.kind, confirmed: yes, subreddit: it.subreddit });
     if (!yes) return;
+    const started = Date.now();
     setBusy(id);
     setMsg(null);
     const r = await send({ type: 'warmup:post', id });
     if (!r.ok) setMsg({ id, text: r.error ?? 'Posting failed' });
+    track('warmup_item_post_finished', {
+      kind: it.kind,
+      ok: r.ok,
+      subreddit: it.subreddit,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Posting failed')),
+    });
     setBusy('');
   };
 
@@ -304,11 +335,11 @@ export function WarmupDrafts({ kind }: { kind: 'comment' | 'post' }) {
         <div className="item" key={it.id}>
           <div className="t">{it.kind === 'post' ? 'New post' : 'Comment'} · r/{it.subreddit}</div>
           <div className="why small">{it.kind === 'comment' ? `on "${it.postTitle}"` : ''} {it.why}</div>
-          {it.kind === 'post' && <input type="text" aria-label="Post title" value={it.title ?? ''} onChange={(e) => setItems(items.map((x) => (x.id === it.id ? { ...x, title: e.target.value } : x)))} />}
-          <textarea aria-label={it.kind === 'post' ? 'Post body' : 'Comment text'} value={it.body} onChange={(e) => setItems(items.map((x) => (x.id === it.id ? { ...x, body: e.target.value } : x)))} />
+          {it.kind === 'post' && <input type="text" aria-label="Post title" value={it.title ?? ''} onChange={(e) => setItems(items.map((x) => (x.id === it.id ? { ...x, title: e.target.value } : x)))} onBlur={() => track('warmup_item_edited', { kind: it.kind, title_len: (it.title ?? '').length, body_len: it.body.length })} />}
+          <textarea aria-label={it.kind === 'post' ? 'Post body' : 'Comment text'} value={it.body} onChange={(e) => setItems(items.map((x) => (x.id === it.id ? { ...x, body: e.target.value } : x)))} onBlur={() => track('warmup_item_edited', { kind: it.kind, title_len: (it.title ?? '').length, body_len: it.body.length })} />
           <div className="row">
             <button className="btn sm approve" disabled={!!busy || agent.running} onClick={() => approve(it.id)}>{busy === it.id ? 'Posting…' : 'Approve & post'}</button>
-            <button className="btn sm" onClick={() => setItems(items.map((x) => (x.id === it.id ? { ...x, status: 'skipped' } : x)))}>Skip</button>
+            <button className="btn sm" onClick={() => { track('warmup_item_skipped', { kind: it.kind, subreddit: it.subreddit }); setItems(items.map((x) => (x.id === it.id ? { ...x, status: 'skipped' } : x))); }}>Skip</button>
             {it.postUrl && <a className="small" href={it.postUrl} target="_blank" rel="noreferrer">Open thread</a>}
           </div>
           {it.status === 'failed' && msg?.id !== it.id && <Notice kind="error">{it.error ?? 'The last attempt failed.'}</Notice>}

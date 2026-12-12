@@ -1,4 +1,4 @@
-import { AbortError, clamp, frame, gauss, isAborted, lognormal, rand, safeHud, sleep, smoothScrollBy } from './human';
+import { AbortError, clamp, emitActivity, frame, gauss, isAborted, lognormal, rand, safeHud, sleep, smoothScrollBy } from './human';
 import { persona, t, tempo } from './persona';
 
 /**
@@ -224,6 +224,7 @@ export class GhostCursor {
   }
 
   async hover(el: Element): Promise<void> {
+    emitActivity('hover');
     await this.reveal(el);
     const r = el.getBoundingClientRect();
     const tx = clamp(r.left + r.width * rand(0.15, 0.65), r.left + 3, r.right - 3);
@@ -235,6 +236,7 @@ export class GhostCursor {
   }
 
   async click(el: Element): Promise<void> {
+    emitActivity('click');
     await this.reveal(el);
     const r = el.getBoundingClientRect();
     // Nobody clicks dead centre. Mostly near-centre with a big spread, sometimes anywhere inside the target
@@ -299,6 +301,7 @@ export class GhostCursor {
       await sleep(clamp(lognormal(85, 0.38), 38, 240));
       el.dispatchEvent(new MouseEvent('mouseup', base));
       el.dispatchEvent(new MouseEvent('click', base));
+      emitActivity('click');
       return true;
     }
     return false;

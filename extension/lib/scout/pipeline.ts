@@ -33,6 +33,7 @@ export interface ScoutIO {
   saveLead(l: Lead): Promise<void>;
   saveSeen(): Promise<void>;
   saveMap(m: ProblemMap): Promise<void>;
+  onEvent?(event: string, properties?: Record<string, unknown>): void;
 }
 
 export interface ScoutInput {
@@ -67,7 +68,8 @@ const upd = (c: Ctx, patch: Partial<ScoutState>) => {
 const fatal = (e: unknown) => e instanceof LlmError && (e.status === 401 || e.status === 402);
 
 /** Grade a pool (already filtered, ordered) and save whoever is a lead. */
-async function gradeAndSave(c: Ctx, pool: Cand[], limit: number): Promise<void> {
+async function gradeAndSave(c: Ctx, pool: Cand[], limit: number, stageName = 'grade'): Promise<void> {
+  const stageStart = c.deps.now();
   const take = pool.slice(0, limit);
   const graded: Graded[] = [];
   for (let i = 0; i < take.length; i += GRADE_BATCH) {
@@ -83,6 +85,7 @@ async function gradeAndSave(c: Ctx, pool: Cand[], limit: number): Promise<void> 
   }
   for (const g of take) c.io.seen.add(g.id);
   graded.sort((a, b) => b.fit - a.fit);
+  let savedHere = 0;
   for (const g of graded) {
     const cand = c.byId.get(g.id);
     const grade = gradeOf(g.fit);
@@ -111,13 +114,25 @@ async function gradeAndSave(c: Ctx, pool: Cand[], limit: number): Promise<void> 
     };
     await c.io.saveLead(lead);
     c.saved.push(lead);
+    savedHere++;
     await upd(c, { found: { ...c.st.found, [grade]: c.st.found[grade] + 1 } });
   }
   await c.io.saveSeen();
+  c.io.onEvent?.('scout_stage_finished', {
+    stage: stageName,
+    duration_ms: Math.max(0, c.deps.now() - stageStart),
+    pool_count: take.length,
+    graded_count: graded.length,
+    saved_count: savedHere,
+    good_count: c.st.found.good,
+    maybe_count: c.st.found.maybe,
+    long_count: c.st.found.long,
+  });
 }
 
 /** Search lines -> filtered, interleaved, de-duplicated pool. */
 async function harvest(c: Ctx, lines: SearchLine[]): Promise<Cand[]> {
+  const stageStart = c.deps.now();
   const groups: Cand[][] = [];
   for (const line of lines) {
     c.io.check();
@@ -136,10 +151,18 @@ async function harvest(c: Ctx, lines: SearchLine[]): Promise<Cand[]> {
   }
   const pool = dedupeOrdered(interleave(groups));
   await upd(c, { candidates: c.st.candidates + pool.length });
+  c.io.onEvent?.('scout_stage_finished', {
+    stage: 'harvest',
+    duration_ms: Math.max(0, c.deps.now() - stageStart),
+    searches_count: lines.length,
+    candidates_count: pool.length,
+    capped_count: c.capped,
+  });
   return pool;
 }
 
 async function mine(c: Ctx, leads: Lead[]) {
+  const stageStart = c.deps.now();
   const byUrl = new Map([...c.byId.values()].map((x) => [x.url, x]));
   const threads = leads
     .filter((l) => l.signal !== 'comment' && l.grade !== 'long')
@@ -157,10 +180,17 @@ async function mine(c: Ctx, leads: Lead[]) {
     pool.push(...f);
   }
   const uniq = dedupeOrdered(pool);
-  if (uniq.length) await gradeAndSave(c, uniq, 80);
+  c.io.onEvent?.('scout_stage_finished', {
+    stage: 'mine',
+    duration_ms: Math.max(0, c.deps.now() - stageStart),
+    threads_count: threads.length,
+    candidates_count: uniq.length,
+  });
+  if (uniq.length) await gradeAndSave(c, uniq, 80, 'grade_comments');
 }
 
 async function expand(c: Ctx, best: Lead[]) {
+  const stageStart = c.deps.now();
   const seeds = best.filter((l) => l.grade === 'good').slice(0, 5);
   if (!seeds.length || c.saved.length >= c.cfg.maxProspects) return;
   await upd(c, { phase: 'finding people like the best leads' });
@@ -177,10 +207,15 @@ async function expand(c: Ctx, best: Lead[]) {
     .map((x) => ({ sub: (x.sub ?? '').replace(/^\/?r\//i, '').replace(/[^\w]/g, '') || null, q: String(x.q ?? '').replace(/["()':]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100), problemId: '', kind: 'echo' as const }))
     .filter((l) => l.q.length >= 8)
     .slice(0, 8);
+  c.io.onEvent?.('scout_stage_finished', {
+    stage: 'expand',
+    duration_ms: Math.max(0, c.deps.now() - stageStart),
+    queries_count: lines.length,
+  });
   if (!lines.length) return;
   await upd(c, { searches: { ...c.st.searches, total: c.st.searches.total + lines.length } });
   const pool = await harvest(c, lines);
-  if (pool.length) await gradeAndSave(c, pool, 60);
+  if (pool.length) await gradeAndSave(c, pool, 60, 'grade_expand');
 }
 
 /** Write the DM (and for good post-leads, a public comment) for these leads and save them as drafts. Returns how many got a DM. */
@@ -217,11 +252,18 @@ export async function runScout(io: ScoutIO, deps: Deps, input: ScoutInput): Prom
   await io.progress(st);
   let map = input.map;
   if (!map || (cfg.icp.trim() && map.icp !== cfg.icp.trim())) {
+    const thinkStart = deps.now();
     st = { ...st, phase: 'thinking about their problems' };
     await io.progress(st);
     map = await thinkProblems(deps, cfg.icp, product);
     await io.saveMap(map);
     io.log('ok', `Scout: worked out ${map.problems.length} problems for this ICP`);
+    io.onEvent?.('scout_stage_finished', {
+      stage: 'think',
+      duration_ms: Math.max(0, deps.now() - thinkStart),
+      problems_count: map.problems.length,
+      excludes_count: map.excludes.length,
+    });
   }
   io.check();
   const lines = buildSearchPlan(map, cfg.maxSearches);
@@ -241,6 +283,7 @@ export async function runScout(io: ScoutIO, deps: Deps, input: ScoutInput): Prom
 
   let written = 0;
   if (cfg.writeMessages) {
+    const writeStart = deps.now();
     await upd(c, { phase: 'writing comments and messages' });
     const todo = c.saved.filter((l) => l.grade === 'good' || l.grade === 'maybe').sort((a, b) => b.fit - a.fit).slice(0, WRITE_MAX);
     // keep c.saved in step with what was saved, so the returned leads include their messages
@@ -250,6 +293,12 @@ export async function runScout(io: ScoutIO, deps: Deps, input: ScoutInput): Prom
       if (at >= 0) c.saved[at] = l;
     };
     written = await writeDrafts({ check: io.check, log: io.log, saveLead }, deps, product, map, todo, () => upd(c, { written: c.st.written + 1 }));
+    io.onEvent?.('scout_stage_finished', {
+      stage: 'write',
+      duration_ms: Math.max(0, deps.now() - writeStart),
+      leads_count: todo.length,
+      written_count: written,
+    });
   }
 
   const f = c.st.found;

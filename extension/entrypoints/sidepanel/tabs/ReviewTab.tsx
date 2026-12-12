@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { track } from '../../../lib/telemetry';
 import { useLeads, useStore } from '../../../lib/useStore';
 import CommentsTab, { PostIdeas } from './CommentsTab';
 import LeadsTab from './LeadsTab';
@@ -19,13 +20,19 @@ export default function ReviewTab({ goto }: { goto: (t: string) => void }) {
   const posts = items.filter((i) => i.kind === 'post' && (i.status === 'pending' || i.status === 'failed')).length;
   const waiting = dmDrafts + comments + posts;
 
+  useEffect(() => {
+    if (f === 'waiting' && waiting === 0) {
+      track('review_empty_state_viewed', { filter: 'waiting' });
+    }
+  }, [f, waiting]);
+
   const tabs: [Filter, string, number][] = [['waiting', 'Waiting', waiting], ['dms', 'DMs', leads.length], ['comments', 'Comments', comments], ['posts', 'Posts', posts]];
 
   return (
     <>
       <div className="seg filter" role="group" aria-label="Show">
         {tabs.map(([id, label, n]) => (
-          <button key={id} className={f === id ? 'on' : ''} aria-pressed={f === id} onClick={() => setF(id)}>{label} ({n})</button>
+          <button key={id} className={f === id ? 'on' : ''} aria-pressed={f === id} onClick={() => { setF(id); track('review_filter_selected', { filter: id, count: n }); }}>{label} ({n})</button>
         ))}
       </div>
 

@@ -6,10 +6,25 @@ import random
 import time
 from datetime import datetime
 
+from .. import analytics as an
 from .bridge import clamp, lognormal
 from .state import State
 
 RAMP = [5, 8, 12, 18, 25, 35, 45, 60]  # DMs/day by account warm-up day
+_noted: dict[tuple, float] = {}  # analytics: (action, reason) -> when last reported, so a loop that keeps asking reports once
+
+
+def _blocked(st: State, action: str, reason: str, **props) -> None:
+    """One `governor_blocked` per account, action and reason every 10 minutes (the agent asks again on every loop)."""
+    try:
+        st.count(f"governor_blocks_{reason}")
+        k, now = (id(st), action, reason), time.time()
+        if now - _noted.get(k, 0) < 600:
+            return
+        _noted[k] = now
+        an.track("governor_blocked", surface="agent", action=action, reason=reason, account_hash=an.hash_id(st.settings.get("my_username")) or None, **props)
+    except Exception:
+        pass
 
 
 def effective_cap(s: dict, now: float | None = None) -> int:
@@ -33,6 +48,7 @@ def check_bandwidth(st: State) -> dict:
         return {"ok": True}
     used_mb = int(st.get_daily().get("bytes", 0)) / (1024 * 1024)
     if used_mb >= cap_mb:
+        _blocked(st, "browse", "bandwidth_cap", mb_used=round(used_mb, 1), mb_cap=cap_mb)
         return {"ok": False, "reason": f"Daily bandwidth cap reached ({used_mb:.1f}/{cap_mb} MB)"}
     return {"ok": True}
 
@@ -45,11 +61,14 @@ def check_dm(st: State) -> dict:
     s, d, now = st.settings, st.get_daily(), time.time()
     if d["paused_until"] > now:
         until = time.strftime("%H:%M", time.localtime(d["paused_until"]))
+        _blocked(st, "dm", "paused", pause_left_ms=int((d["paused_until"] - now) * 1000))
         return dict(ok=False, hard=True, reason=f"Paused until {until} (Reddit pushed back earlier)")
     if not in_active_hours(s):
+        _blocked(st, "dm", "outside_active_hours", active_start=s["active_start"], active_end=s["active_end"])
         return dict(ok=False, hard=True, reason=f"Outside active hours ({s['active_start']}:00–{s['active_end']}:00)")
     cap = effective_cap(s, now)
     if d["count"] >= cap:
+        _blocked(st, "dm", "daily_cap", daily_dm_count=d["count"], cap_count=cap, is_warmup=bool(s["warmup"]))
         return dict(ok=False, hard=True, reason=f"Daily cap reached ({d['count']}/{cap})")
     if d["next_dm_at"] > now:
         return dict(ok=False, hard=False, reason="Waiting between DMs", wait=d["next_dm_at"] - now)
@@ -73,9 +92,12 @@ def record_dm(st: State) -> None:
     st.save()
 
 
-def pause_for(st: State, seconds: float) -> None:
+def pause_for(st: State, seconds: float, reason: str | None = None, action: str | None = None) -> None:
     st.get_daily()["paused_until"] = time.time() + seconds
     st.save()
+    st.count("governor_pauses")
+    an.track("governor_paused", surface="agent", reason=reason or "unspecified", action=action, pause_ms=int(seconds * 1000),
+             account_hash=an.hash_id(st.settings.get("my_username")) or None)
 
 
 def check_comment(st: State, now: float | None = None) -> dict:
@@ -86,8 +108,10 @@ def check_comment(st: State, now: float | None = None) -> dict:
     d, s = st.get_daily(), st.settings
     now = now or time.time()
     if d["paused_until"] > now:
+        _blocked(st, "comment", "paused", pause_left_ms=int((d["paused_until"] - now) * 1000))
         return {"ok": False, "reason": "commenting is paused on this account (rate limit or captcha)"}
     if d.get("comments", 0) >= s.get("comments_per_day", 10):
+        _blocked(st, "comment", "daily_cap", daily_comment_count=d.get("comments", 0), cap_count=s.get("comments_per_day", 10))
         return {"ok": False, "reason": f"daily comment cap reached ({d.get('comments', 0)}/{s.get('comments_per_day', 10)})"}
     return {"ok": True}
 

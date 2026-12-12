@@ -30,6 +30,8 @@ export interface Settings {
   // Scout backend (finds leads without any Reddit login; empty = run the scout inside the browser, still logged out)
   scoutUrl: string;
   scoutToken: string;
+  // Product analytics opt-in (PostHog in store mode, local desktop app in Loft mode)
+  telemetry: boolean;
 }
 
 export interface Product {

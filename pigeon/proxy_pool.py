@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from . import analytics as an
 from .cli import parse_proxy
 from .client import HOME
 from .engine import proxy_session_key
@@ -86,6 +87,7 @@ def validate_proxy_assignment(proxy: Optional[dict], profiles: list[dict], *, pi
         return
     owner = used_proxy_keys(profiles, exclude_pid=pid).get(target_key)
     if owner is not None:
+        an.track("proxy_collision_blocked", profile_count=len(profiles), is_edit=pid is not None)
         raise ProxyPoolError(
             f"That proxy is already assigned to profile {owner.get('id')} ({owner.get('name', owner.get('id'))}). "
             "Each Reddit account must use its own unique residential IP."
@@ -100,7 +102,11 @@ def allocate_proxy(profiles: list[dict], *, home: Optional[Path] = None) -> Opti
     used = used_proxy_keys(profiles)
     for px in pool:
         if proxy_session_key(px) not in used:
+            an.track("proxy_pool_allocated", ok=True, requested_count=1, pool_count=len(pool), used_count=len(used) + 1,
+                     free_count=len(pool) - len(used) - 1)
             return dict(px)
+    an.track("proxy_pool_allocated", ok=False, error_kind="exhausted", requested_count=1, pool_count=len(pool), used_count=len(used),
+             free_count=0)
     raise ProxyPoolError(
         f"All {len(pool)} residential proxies in the pool are already assigned to existing profiles. "
         "Add more proxies or pass an explicit unused proxy."
@@ -114,6 +120,8 @@ def allocate_batch(profiles: list[dict], count: int, *, home: Optional[Path] = N
         return None
     used = used_proxy_keys(profiles)
     free = [dict(px) for px in pool if proxy_session_key(px) not in used]
+    an.track("proxy_pool_allocated", ok=len(free) >= count, requested_count=count, pool_count=len(pool), used_count=len(used),
+             free_count=len(free), error_kind=None if len(free) >= count else "exhausted")
     if len(free) < count:
         raise ProxyPoolError(
             f"Only {len(free)} unused residential proxies left in the {len(pool)}-proxy pool, "

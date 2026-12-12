@@ -35,6 +35,7 @@ from fastapi.responses import HTMLResponse
 from starlette.websockets import WebSocketState
 from pydantic import BaseModel
 
+from . import analytics as an
 from . import crypto
 from .client import Client
 
@@ -97,6 +98,9 @@ class Session:
         self.tabs: list[dict] = []
         self.name = ""
         self.started = time.time()
+        self.analytics: dict = {}  # distinct_id and $groups of the person who started it (set by the runner app)
+        self.inputs: dict[str, int] = {}  # viewer input events by type, counted for analytics (never their content)
+        self.viewer_visits = 0
         self.home = Path(tempfile.mkdtemp(prefix="pigeon-run-"))
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -113,6 +117,11 @@ class Session:
         finally:
             shutil.rmtree(self.home, ignore_errors=True)
             self.ended_at = time.time()
+            an.track("runner_session_ended", **self.analytics, profile_id=self.pid, reason=self.reason, status=self.status,
+                     ok=self.status != "error", duration_ms=int((self.ended_at - self.started) * 1000), frame_count=self.frame_no,
+                     viewer_visit_count=self.viewer_visits, tab_count=len(self.tabs), input_count=sum(self.inputs.values()),
+                     error_kind="session_error" if self.status == "error" else None,
+                     **{f"input_{k}_count": v for k, v in self.inputs.items()})
 
     def _mark_running(self) -> None:
         self.idle_since = time.time()
@@ -120,6 +129,7 @@ class Session:
 
     def attach(self) -> None:
         self.viewers += 1
+        self.viewer_visits += 1
 
     def detach(self) -> None:
         self.viewers = max(0, self.viewers - 1)
@@ -165,6 +175,8 @@ class Session:
     def _apply(self, ctx, state, c: dict) -> None:
         page = state["page"]
         t = c.get("t")
+        k = t if t in INPUT_TYPES else "other"
+        self.inputs[k] = self.inputs.get(k, 0) + 1
         if t == "click":
             page.mouse.click(float(c["x"]), float(c["y"]), button=c.get("button", "left"), click_count=int(c.get("n", 1)))
         elif t == "move":
@@ -243,18 +255,24 @@ def ended_page(s: Optional[Session], idle_timeout: float) -> tuple[str, int]:
                              next="You can close this tab, or start the account again from the Pigeon dashboard."), 410
 
 
+INPUT_TYPES = ("click", "move", "scroll", "key", "type", "goto", "back", "forward", "reload", "tab", "newtab", "closetab")
+
+
 def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep: float = 3600.0,
                   reap_every: float = 5.0) -> FastAPI:
     """idle_timeout: seconds with no viewer before a running session is stopped and saved (default from
     PIGEON_RUNNER_IDLE_MINUTES, 10 minutes). ended_keep: how long an ended session stays visible."""
     idle = idle_timeout_default() if idle_timeout is None else float(idle_timeout)
     sessions: dict[str, Session] = {}
+    an.set_surface("runner")
+    an.track("runner_started", idle_minutes=round(idle / 60, 1), max_session_count=MAX_SESSIONS)
 
     def reap(now: Optional[float] = None) -> None:
         now = now or time.time()
         for sid, s in list(sessions.items()):
             if s.status == "running" and not s.viewers and not s.stop.is_set() and now - s.idle_since >= idle:
                 s.reason = "idle"
+                an.track("runner_session_idle_stopped", **s.analytics, profile_id=s.pid, idle_ms=int((now - s.idle_since) * 1000))
                 s.log.append(f"stopping: no one watched for {round(idle / 60, 1)} min")
                 s.stop.set()  # the browser thread syncs and unlocks on its way out
             elif s.status in ENDED and s.ended_at and now - s.ended_at >= ended_keep:
@@ -292,8 +310,10 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
         need_key(x_runner_key)
         live = [s for s in sessions.values() if s.status in ("starting", "running", "syncing")]
         if len(live) >= MAX_SESSIONS:
+            an.track("runner_session_start_failed", profile_id=body.profile_id, error_kind="runner_full", live_session_count=len(live))
             raise HTTPException(503, "runner is full")
         if any(s.pid == body.profile_id and s.client.server == body.server.rstrip("/") for s in live):
+            an.track("runner_session_start_failed", profile_id=body.profile_id, error_kind="already_running")
             raise HTTPException(409, "this profile is already running here")
         ca_path = None
         if body.ca:
@@ -306,7 +326,10 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
         c.keys[body.team_id] = (body.key_epoch, crypto.b64d(body.team_key))
         me = c.me()
         s = Session(c, body.profile_id, me["email"])
+        hh = an.host_hash(body.server)
+        s.analytics = {"distinct_id": f"u:{me.get('id')}@{hh}", "$groups": {"team": f"team:{body.team_id}@{hh}"}, "team_id": body.team_id}
         sessions[s.id] = s
+        an.track("runner_session_started", **s.analytics, profile_id=body.profile_id, has_ca=bool(body.ca), live_session_count=len(live) + 1)
         return {"id": s.id, "view": f"/v/{s.id}?t={s.view_token}"}
 
     @app.get("/sessions")
@@ -323,6 +346,8 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
             by_view(sid, t)
         if s.status not in ENDED:
             s.reason = s.reason or "stopped"
+        an.track("runner_session_stop_requested", **s.analytics, profile_id=s.pid, by="admin" if x_runner_key else "viewer",
+                 status=s.status)
         s.stop.set()
         s.thread.join(120)
         return s.info()
@@ -330,6 +355,19 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
     @app.get("/sessions/{sid}/status")
     def status(sid: str, t: str = ""):
         return by_view(sid, t).info()
+
+    @app.get("/v/{sid}/telemetry")
+    def view_telemetry(sid: str, t: str = ""):
+        """posthog-js settings for the viewer page (same shape as the desktop app's /api/telemetry/config). The viewer streams Reddit
+        pages, so session replay is always off here."""
+        s = by_view(sid, t)
+        cfg = an.config_for_client()
+        if s.analytics.get("distinct_id"):
+            cfg["distinct_id"] = s.analytics["distinct_id"]
+            cfg["groups"] = s.analytics.get("$groups") or {}
+        cfg["super"] = {**cfg.get("super", {}), "surface": "viewer", "profile_id": s.pid}
+        cfg["replay"] = False
+        return cfg
 
     @app.get("/v/{sid}", response_class=HTMLResponse)
     def view(sid: str, t: str = ""):
@@ -351,6 +389,8 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
             return
         s.attach()
         sent = -1
+        t_conn, frames = time.time(), 0
+        an.track("runner_viewer_connected", **s.analytics, profile_id=s.pid, viewer_count=s.viewers, status=s.status)
 
         async def receiver():
             while True:
@@ -371,6 +411,7 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
                     break
                 if s.frame_no != sent and s.frame:
                     sent = s.frame_no
+                    frames += 1
                     await sock.send_bytes(s.frame)
                 st = s.view_status(idle)
                 if tick % 6 == 0 or st != last:
@@ -383,6 +424,8 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
         finally:
             s.detach()
             rx.cancel()
+            an.track("runner_viewer_disconnected", **s.analytics, profile_id=s.pid, duration_ms=int((time.time() - t_conn) * 1000),
+                     frame_count=frames, viewer_count=s.viewers, status=s.status)
             if sock.client_state == WebSocketState.CONNECTED and sock.application_state == WebSocketState.CONNECTED:
                 with contextlib.suppress(Exception):
                     await sock.close()
@@ -400,6 +443,7 @@ def create_runner(key: str, *, idle_timeout: Optional[float] = None, ended_keep:
 def start_cloud_session(client: Client, pid: int, runner: dict) -> dict:
     """Ask a runner to run a profile. Returns {id, view (absolute URL)}."""
     import httpx
+    t0 = time.perf_counter()
     info = client.profile(pid)
     tid = info["team_id"]
     ca_text = Path(client.ca).read_text() if client.ca else None
@@ -414,7 +458,11 @@ def start_cloud_session(client: Client, pid: int, runner: dict) -> dict:
         except Exception:
             detail = r.text
         from .client import PigeonError
+        an.track("cloud_session_requested", profile_id=pid, ok=False, status=r.status_code, error_kind=f"runner_{r.status_code}",
+                 duration_ms=int((time.perf_counter() - t0) * 1000))
         raise PigeonError(r.status_code, f"runner: {detail}")
     out = r.json()
     out["view"] = runner["url"] + out["view"]
+    an.track("cloud_session_requested", profile_id=pid, ok=True, duration_ms=int((time.perf_counter() - t0) * 1000),
+             is_https=str(runner.get("url", "")).startswith("https://"))
     return out

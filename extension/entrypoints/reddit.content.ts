@@ -2,11 +2,80 @@ import { defineContentScript } from 'wxt/utils/define-content-script';
 import type { CommentData, DmResult, PostData, ReadMeta } from '../lib/types';
 import { GhostCursor } from '../lib/page/cursor';
 import { deepQueryAll, editorText, findClickables, inViewport, isVisible, pageText, typeInto, typoLog } from '../lib/page/dom';
-import { AbortError, clamp, lognormal, pick, rand, setAborted, sleep, smoothScrollBy, waitFor } from '../lib/page/human';
+import { AbortError, clamp, lognormal, pick, rand, setAborted, setActivityHook, sleep, smoothScrollBy, waitFor } from '../lib/page/human';
 import { persona, t, userPace } from '../lib/page/persona';
 import { isHuman, readComments, readPosts } from '../lib/page/reader';
+import { setTelemetrySurface, track } from '../lib/telemetry';
 
 const cursor = new GhostCursor();
+
+const activity = {
+  clicks_count: 0,
+  scrolls_count: 0,
+  navigations_count: 0,
+  commands_count: 0,
+  hovers_count: 0,
+  upvotes_count: 0,
+  dms_count: 0,
+  comments_count: 0,
+  posts_count: 0,
+  joins_count: 0,
+  errors_count: 0,
+  aborts_count: 0,
+  windowStart: Date.now(),
+};
+
+function totalActivity(): number {
+  return (
+    activity.clicks_count +
+    activity.scrolls_count +
+    activity.navigations_count +
+    activity.commands_count +
+    activity.hovers_count +
+    activity.upvotes_count +
+    activity.dms_count +
+    activity.comments_count +
+    activity.posts_count +
+    activity.joins_count +
+    activity.errors_count +
+    activity.aborts_count
+  );
+}
+
+function flushContentActivity(): void {
+  if (standDown || totalActivity() === 0) return;
+  const now = Date.now();
+  const payload = {
+    clicks_count: activity.clicks_count,
+    scrolls_count: activity.scrolls_count,
+    navigations_count: activity.navigations_count,
+    commands_count: activity.commands_count,
+    hovers_count: activity.hovers_count,
+    upvotes_count: activity.upvotes_count,
+    dms_count: activity.dms_count,
+    comments_count: activity.comments_count,
+    posts_count: activity.posts_count,
+    joins_count: activity.joins_count,
+    errors_count: activity.errors_count,
+    aborts_count: activity.aborts_count,
+    duration_ms: Math.max(0, now - activity.windowStart),
+    is_bridge: !!(window as any).__pigeon,
+  };
+  activity.clicks_count = 0;
+  activity.scrolls_count = 0;
+  activity.navigations_count = 0;
+  activity.commands_count = 0;
+  activity.hovers_count = 0;
+  activity.upvotes_count = 0;
+  activity.dms_count = 0;
+  activity.comments_count = 0;
+  activity.posts_count = 0;
+  activity.joins_count = 0;
+  activity.errors_count = 0;
+  activity.aborts_count = 0;
+  activity.windowStart = now;
+  track('content_activity_batch', payload, 'extension_content');
+}
 
 // dwell time on a title/snippet: depends on its length, this session's patience, and plain randomness
 const readTime = (text: string) => clamp(t(text.length * lognormal(28, 0.4) * persona.patience, 0.45), 500, 9000);
@@ -508,11 +577,15 @@ function scanInbox() {
 /** Run one command from the extension (or, in the test-only build, from a test page). Never throws: errors come back as {ok:false}. */
 async function handle(msg: any): Promise<unknown> {
   if (msg.cmd === 'abort') {
+    activity.aborts_count++;
     setAborted(true);
     cursor.hud('');
     return { ok: true };
   }
   setAborted(false);
+  if (msg.cmd !== 'ping' && msg.cmd !== 'url' && msg.cmd !== 'hud') {
+    activity.commands_count++;
+  }
   try {
     switch (msg.cmd) {
       case 'ping': return { ok: true, url: location.href };
@@ -530,14 +603,42 @@ async function handle(msg: any): Promise<unknown> {
       case 'browse': return { ok: true, posts: await browse(msg.maxPosts ?? 25, msg.seconds ?? 35) };
       case 'readPost': return { ok: true, ...(await readPost({ deep: !!msg.deep, me: msg.me })) };
       case 'clickLink': return clickLinkAsync(msg.hrefIncludes);
-      case 'upvote': return upvote(msg.scope, msg.permalink);
-      case 'join': return join();
-      case 'dm': return dm(msg.text);
-      case 'postComment': return postComment(msg.text);
-      case 'replyToComment': return replyToComment(msg.commentId, msg.text);
+      case 'upvote': {
+        const r = await upvote(msg.scope, msg.permalink);
+        if (r.ok && !r.already) activity.upvotes_count++;
+        return r;
+      }
+      case 'join': {
+        const r = await join();
+        if (r.ok && !r.already) activity.joins_count++;
+        return r;
+      }
+      case 'dm': {
+        const r = await dm(msg.text);
+        if (r.ok) activity.dms_count++;
+        else activity.errors_count++;
+        return r;
+      }
+      case 'postComment': {
+        const r = await postComment(msg.text);
+        if (r.ok) activity.comments_count++;
+        else activity.errors_count++;
+        return r;
+      }
+      case 'replyToComment': {
+        const r = await replyToComment(msg.commentId, msg.text);
+        if (r.ok) activity.comments_count++;
+        else activity.errors_count++;
+        return r;
+      }
       case 'openChat': return openChatFromProfile();
       case 'readChat': return readChat(msg.maxScrolls ?? 14);
-      case 'submitPost': return submitPost(msg.title, msg.body ?? '');
+      case 'submitPost': {
+        const r = await submitPost(msg.title, msg.body ?? '');
+        if (r.ok) activity.posts_count++;
+        else activity.errors_count++;
+        return r;
+      }
       case 'submitErrors': return { ok: true, errors: submitErrors() };
       case 'probe': return probePage(msg.kind);
       case 'scanPage': return { ok: true, items: scanPage() };
@@ -545,6 +646,8 @@ async function handle(msg: any): Promise<unknown> {
       default: return { ok: false, error: 'unknown command ' + msg.cmd };
     }
   } catch (e) {
+    if (e instanceof AbortError) activity.aborts_count++;
+    else activity.errors_count++;
     return { ok: false, aborted: e instanceof AbortError, error: String((e as Error)?.message ?? e) };
   }
 }
@@ -568,6 +671,33 @@ export default defineContentScript({
   matches: ['*://*.reddit.com/*'],
   runAt: 'document_idle',
   main() {
+    setTelemetrySurface('extension_content');
+    setActivityHook((kind) => {
+      if (kind === 'click') activity.clicks_count++;
+      else if (kind === 'scroll') activity.scrolls_count++;
+      else if (kind === 'hover') activity.hovers_count++;
+    });
+    activity.navigations_count++;
+    let lastPath = location.pathname;
+    const trackNav = () => {
+      if (location.pathname !== lastPath) {
+        lastPath = location.pathname;
+        activity.navigations_count++;
+      }
+    };
+    window.addEventListener('popstate', trackNav);
+    window.addEventListener('hashchange', trackNav);
+    const navTimer = setInterval(trackNav, 2000);
+    const flushTimer = setInterval(flushContentActivity, 15_000);
+    window.addEventListener('pagehide', () => {
+      clearInterval(navTimer);
+      clearInterval(flushTimer);
+      flushContentActivity();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushContentActivity();
+    });
+
     cursor.mount(() => chrome.runtime.sendMessage({ type: 'user-stop' }));
     standDownForBridge();
     const applyPace = (s: { pace?: number } | undefined) => (userPace.v = clamp(s?.pace ?? 1, 0.5, 2));

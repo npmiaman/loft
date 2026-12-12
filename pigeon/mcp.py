@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from . import analytics as an
 from . import control
 from .client import PigeonError
 from .netguard import direct_client, require_loopback
@@ -592,6 +593,51 @@ INSTRUCTIONS = (
     "send_lead / post_comment.")
 
 
+def _tool_event(name: str, args: tuple, kw: dict, t0: float, out: Any = None, exc: BaseException | None = None) -> None:
+    """One `mcp_tool_called` per tool call: which tool, how it went, how long, how many profiles. Argument names only, never values."""
+    try:
+        ids = kw.get("ids")
+        n = len(ids) if isinstance(ids, (list, tuple)) else len(kw["tasks"]) if isinstance(kw.get("tasks"), list) else \
+            (1 if kw.get("id") is not None or kw.get("profile_dir") else 0)
+        ok = exc is None and not (isinstance(out, dict) and (out.get("ok") is False or ("error" in out and not out.get("ok", False))))
+        kind = an.error_kind(exc) if exc is not None else (str(out.get("code") or out.get("reason") or "tool_error")[:40]
+                                                          if not ok and isinstance(out, dict) else None)
+        an.track("mcp_tool_called", tool=name, ok=ok, duration_ms=int((time.perf_counter() - t0) * 1000), profile_count=n,
+                 dry_run=kw.get("dry_run"), error_kind=kind, arg_names=sorted(kw)[:20], positional_count=len(args),
+                 is_no_send=REQUEST_NO_SEND.get(), result_count=len(out) if isinstance(out, list) else None)
+    except Exception:
+        pass
+
+
+def tracked_tool(fn):
+    """Wrap a tool function (sync or async) so every call is counted. The signature is kept: the SDK builds the input schema from it."""
+    name = fn.__name__
+    if asyncio.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def awrapped(*a, **k):
+            t0 = time.perf_counter()
+            try:
+                out = await fn(*a, **k)
+            except BaseException as e:
+                _tool_event(name, a, k, t0, exc=e)
+                raise
+            _tool_event(name, a, k, t0, out)
+            return out
+        return awrapped
+
+    @functools.wraps(fn)
+    def wrapped(*a, **k):
+        t0 = time.perf_counter()
+        try:
+            out = fn(*a, **k)
+        except BaseException as e:
+            _tool_event(name, a, k, t0, exc=e)
+            raise
+        _tool_event(name, a, k, t0, out)
+        return out
+    return wrapped
+
+
 def _server_class():
     try:
         from mcp.server.mcpserver import MCPServer as Server  # mcp 2.x
@@ -618,6 +664,8 @@ def build_server(backend: Backend):
 def register(srv, backend: Backend) -> None:
     """Add the orchestrator tools to `srv`. Tool functions are thin: Backend does the work, in a thread so a slow call never stalls the stdio loop."""
     def tool(fn):
+        fn = tracked_tool(fn)
+
         @functools.wraps(fn)  # keeps the real signature, which is what the SDK turns into the tool's input schema
         async def wrapped(*a, **k):
             try:

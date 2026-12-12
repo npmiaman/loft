@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
-import { api } from "@/lib/api";
+import { page, restoreBasePage, setBasePage, track, trackFirstAction } from "@/lib/analytics";
+import { api, classifyError } from "@/lib/api";
 import { PigeonProvider } from "@/lib/store";
 import { AccountsPage } from "./accounts/accounts-page";
 import { Login } from "./login";
@@ -19,11 +20,29 @@ import { usePigeon } from "@/lib/store";
 
 function NoTeam() {
   const { act } = usePigeon(); const [name, setName] = React.useState(""); const [code, setCode] = React.useState("");
+  React.useEffect(() => {
+    setBasePage("/onboarding/no-team");
+    track("onboarding_no_team_shown");
+  }, []);
+  const create = async () => {
+    trackFirstAction("team_create_clicked");
+    track("team_create_clicked", { source: "no_team" });
+    const t0 = performance.now();
+    const ok = await act(() => api("POST", "/teams", { name }));
+    track("team_create_submitted", { source: "no_team", ok, team_name_len: name.trim().length, duration_ms: Math.round(performance.now() - t0) });
+  };
+  const join = async () => {
+    trackFirstAction("team_join_clicked");
+    track("team_join_clicked", { source: "no_team" });
+    const t0 = performance.now();
+    const ok = await act(() => api("POST", "/join", { code }));
+    track("team_join_submitted", { source: "no_team", ok, invite_len: code.trim().length, duration_ms: Math.round(performance.now() - t0) });
+  };
   return (
     <AuthPage>
       <div className="flex flex-col space-y-1"><h1 className="text-2xl font-bold tracking-tight">You're not in a team yet</h1><p className="text-base text-mute">Create one, or join with an invite code.</p></div>
-      <Field label="Create a team"><div className="flex gap-2"><Input id="tn" value={name} onChange={(e) => setName(e.target.value)} placeholder="Team name" /><Button variant="primary" disabled={!name.trim()} onClick={() => act(() => api("POST", "/teams", { name }))}>Create</Button></div></Field>
-      <Field label="Or join with an invite code"><div className="flex gap-2"><Input value={code} onChange={(e) => setCode(e.target.value)} /><Button disabled={!code.trim()} onClick={() => act(() => api("POST", "/join", { code }))}>Join</Button></div></Field>
+      <Field label="Create a team"><div className="flex gap-2"><Input id="tn" value={name} onChange={(e) => setName(e.target.value)} placeholder="Team name" /><Button variant="primary" disabled={!name.trim()} onClick={create}>Create</Button></div></Field>
+      <Field label="Or join with an invite code"><div className="flex gap-2"><Input value={code} onChange={(e) => setCode(e.target.value)} className="ph-no-capture" data-ph-mask /><Button disabled={!code.trim()} onClick={join}>Join</Button></div></Field>
     </AuthPage>
   );
 }
@@ -31,17 +50,28 @@ function NoTeam() {
 /** Signed in, but this device can't decrypt the team's accounts: paste the full invite code (it carries the key), or sign in again. */
 function NoKey() {
   const { act } = usePigeon(); const [code, setCode] = React.useState(""); const [busy, setBusy] = React.useState(false);
-  const join = async () => { setBusy(true); await act(() => api("POST", "/join", { code: code.trim() }), "Key added. Your accounts are unlocked."); setBusy(false); };
+  React.useEffect(() => {
+    setBasePage("/onboarding/no-key");
+    track("onboarding_no_key_shown");
+  }, []);
+  const join = async () => {
+    trackFirstAction("team_key_join");
+    setBusy(true);
+    const t0 = performance.now();
+    const ok = await act(() => api("POST", "/join", { code: code.trim() }), "Key added. Your accounts are unlocked.");
+    track("team_key_join_submitted", { ok, invite_len: code.trim().length, duration_ms: Math.round(performance.now() - t0) });
+    setBusy(false);
+  };
   return (
     <div className="max-w-xl space-y-4">
       <Callout tone="warn"><b>This device doesn't have the team's encryption key.</b> <span className="text-mute">Accounts are end-to-end encrypted, so they can't be opened here yet.</span></Callout>
       <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); join(); }}>
         <Field label="Full invite code" hint={<>The whole code from your invite, including the part after the last dot. Ask an owner or admin for a new one if you don&apos;t have it.</>}>
-          <div className="flex gap-2"><Input id="keycode" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste the invite code" autoComplete="off" spellCheck={false} />
+          <div className="flex gap-2"><Input id="keycode" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste the invite code" autoComplete="off" spellCheck={false} className="ph-no-capture" data-ph-mask />
             <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()}>Join</Button></div>
         </Field>
       </form>
-      <p className="text-sm text-mute">Or sign in again with your password on this device. <Button size="sm" variant="ghost" className="ml-1" onClick={() => act(() => api("POST", "/logout"))}>Sign in again</Button></p>
+      <p className="text-sm text-mute">Or sign in again with your password on this device. <Button size="sm" variant="ghost" className="ml-1" onClick={() => { track("auth_relogin_clicked"); act(() => api("POST", "/logout")); }}>Sign in again</Button></p>
     </div>
   );
 }
@@ -53,7 +83,7 @@ function ConnectionLost() {
   return (
     <div role="alert" className="sticky top-14 z-20 flex flex-wrap items-center gap-3 border-b border-transparent bg-bad-bg px-4 py-2.5 text-sm text-bad md:top-0 md:px-10">
       <span className="min-w-0 flex-1"><b>Lost connection to the Pigeon app.</b> Retrying every few seconds. Actions are paused until it&apos;s back.</span>
-      <Button size="sm" loading={busy} onClick={async () => { setBusy(true); await refresh(); setBusy(false); }}>Retry</Button>
+      <Button size="sm" loading={busy} onClick={async () => { track("app_retry_clicked"); setBusy(true); await refresh(); setBusy(false); }}>Retry</Button>
     </div>
   );
 }
@@ -65,7 +95,10 @@ function Signed() {
   const [settings, setSettings] = React.useState<SectionId | null>(null); // Settings is a floating window over the current page
   const openSettings = (sub?: string) => {
     const sec = (SECTION_IDS.includes(sub as SectionId) ? sub : "profile") as SectionId;
-    setSettings(sec);
+    setSettings((prev) => {
+      if (prev === null) track("settings_dialog_opened", { section: sec });
+      return sec;
+    });
     window.history.replaceState(null, "", `#settings/${sec}`);
   };
   const openTeam = (sub?: string) => {
@@ -83,33 +116,57 @@ function Signed() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const setTab = (t: Tab, sub?: string) => {
+    trackFirstAction(`nav_${t}`);
+    track("nav_tab_changed", { tab: t, sub });
     if (t === "settings") return isTeamTab(sub) ? openTeam(sub) : openSettings(sub);
     if (t === "team") return openTeam(sub);
     setTabState(t);
     window.history.replaceState(null, "", "#" + t);
   };
-  const closeSettings = () => { setSettings(null); window.history.replaceState(null, "", "#" + (tab === "team" ? `team/${teamTab}` : tab)); };
+  const closeSettings = () => {
+    track("settings_dialog_closed", { section: settings });
+    setSettings(null);
+    window.history.replaceState(null, "", "#" + (tab === "team" ? `team/${teamTab}` : tab));
+    restoreBasePage();
+  };
   const noTeam = !s.me?.teams.length;
+  React.useEffect(() => {
+    if (noTeam || !s.has_key) return;
+    const base = tab === "team" ? `/dashboard/team/${teamTab}` : `/dashboard/${tab}`;
+    setBasePage(base, { tab, team_tab: tab === "team" ? teamTab : undefined });
+  }, [noTeam, s.has_key, tab, teamTab]);
+  React.useEffect(() => {
+    if (settings) page(`/dashboard/settings/${settings}`, { section: settings });
+  }, [settings]);
   if (noTeam) return <NoTeam />;
   return (
     <NavCtx.Provider value={setTab}><Shell tab={tab} setTab={setTab} banner={<ConnectionLost />}><fieldset disabled={!!offline} className="contents">
       {!s.has_key ? <NoKey /> : tab === "accounts" ? <AccountsPage /> : tab === "review" ? <ReviewPage />
         : tab === "activity" ? <ActivityPage /> : tab === "team" ? <TeamPage tab={teamTab} onTab={openTeam} /> : <OverviewPage />}
     </fieldset></Shell>
-    <SettingsDialog section={settings} onSection={(x) => { setSettings(x); window.history.replaceState(null, "", `#settings/${x}`); }} onClose={closeSettings} /></NavCtx.Provider>
+    <SettingsDialog section={settings} onSection={(x) => { track("settings_section_changed", { section: x }); setSettings(x); window.history.replaceState(null, "", `#settings/${x}`); }} onClose={closeSettings} /></NavCtx.Provider>
   );
 }
 
 export function App() {
+  const errLogged = React.useRef(false);
   return (
     <PigeonProvider>
-      {(s, error, refresh) => <ConfirmProvider>{!s
-        ? <div className="grid h-screen place-items-center">{error
-            ? <p className="max-w-sm text-center text-bad">Can't reach the Pigeon app: {error}</p>
-            : <i className="size-5 animate-spin rounded-full border-2 border-line2 border-t-ink" aria-label="Loading" />}</div>
-        : !s.signed_in
-          ? <Login server={s.server} onDone={refresh} />
-          : <Signed />}</ConfirmProvider>}
+      {(s, error, refresh) => {
+        if (!s && error && !errLogged.current) {
+          errLogged.current = true;
+          track("app_connect_failed", { error_kind: classifyError(error, 0) });
+        } else if (s) {
+          errLogged.current = false;
+        }
+        return <ConfirmProvider>{!s
+          ? <div className="grid h-screen place-items-center">{error
+              ? <p className="max-w-sm text-center text-bad">Can't reach the Pigeon app: {error}</p>
+              : <i className="size-5 animate-spin rounded-full border-2 border-line2 border-t-ink" aria-label="Loading" />}</div>
+          : !s.signed_in
+            ? <Login server={s.server} onDone={refresh} />
+            : <Signed />}</ConfirmProvider>;
+      }}
     </PigeonProvider>
   );
 }

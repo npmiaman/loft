@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .. import analytics as an
 from ..control import SessionControl
 from . import governor, ops
 from .agent import Agent
@@ -28,6 +29,37 @@ from .state import State
 
 MODES = ("find", "dm", "full")
 NEEDS_LLM = {"setup", "discover"}
+
+
+class job_events:
+    """Analytics for one agent job: `agent_job_started`, then `agent_job_finished` (ok, or stopped) or `agent_job_failed`, with
+    duration_ms and every outcome counted while it ran (`posts_read_count`, `dms_sent_count`, ...). Argument names only, never values."""
+
+    def __init__(self, st: State, kind: str, args: dict | None, pid: int, **extra):
+        self.st, self.kind, self.pid = st, kind, pid
+        a = args or {}
+        self.props = dict(job_kind=kind, profile_id=pid, profile_count=1, mode=a.get("mode") if kind == "run" else None,
+                          arg_names=sorted(a)[:20], writer=st.settings.get("writer"), is_warmup=bool(st.settings.get("warmup")),
+                          account_hash=an.hash_id(st.settings.get("my_username")) or None, **extra)
+        self.stopped = False
+
+    def __enter__(self):
+        self.t0, self.before = time.perf_counter(), dict(self.st.metrics)
+        an.track("agent_job_started", surface="agent", **self.props)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        try:
+            counts = {f"{k}_count": v - self.before.get(k, 0) for k, v in self.st.metrics.items() if v != self.before.get(k, 0)}
+            stopped = self.stopped or (et is not None and issubclass(et, (Stop, KeyboardInterrupt)))
+            p = dict(self.props, duration_ms=int((time.perf_counter() - self.t0) * 1000), **counts)
+            if et is None or stopped:
+                an.track("agent_job_finished", surface="agent", **p, ok=et is None and not self.stopped, is_stopped=stopped)
+            else:
+                an.track("agent_job_failed", surface="agent", **p, ok=False, error_kind=an.error_kind(ev))
+        except Exception:
+            pass
+        return False
 
 
 class PigeonHost:
@@ -106,7 +138,7 @@ class PigeonHost:
         name, args = body.get("op", ""), body.get("args") or {}
 
         def go():
-            out = ops.run_state_op(ops.Ctx(self.st, self.llm_factory(self.st), self.central), name, args)
+            out = ops.run_state_op(ops.Ctx(self.st, self.llm_factory(self.st), self.central), name, args, live=True)
             self.st.save()
             return out
         try:
@@ -194,7 +226,8 @@ class PigeonHost:
                     raise Stop()
                 self.bridge = bridge
             agent = Agent(bridge, self.st, self.llm_factory(self.st), self.central, diag_dir=self.home / str(self.pid) / "diagnostics")
-            out = ops.run_browser_op(agent, kind, args)
+            with job_events(self.st, kind, args, self.pid, where="attached", has_central=self.central is not None):
+                out = ops.run_browser_op(agent, kind, args)
             self.last = dict(kind=kind, ok=True, out=out.get("out", ""), at=time.time())
         except Stop:
             self.last = dict(kind=kind, ok=False, error="stopped", at=time.time())

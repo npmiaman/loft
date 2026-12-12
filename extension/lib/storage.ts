@@ -1,4 +1,5 @@
 import { contactedAfterClear, migrateSettings, unsentLeadKeys } from './safety';
+import { classifyError, track } from './telemetry';
 import type {
   AgentState, Daily, Lead, LogLine, Opportunity, PostIdea, ProblemMap, Product, ReadRecord, ScoutConfig, ScoutState,
   Settings, Subreddit, Template, WarmupDaily, WarmupItem, WarmupState,
@@ -36,6 +37,7 @@ export const DEFAULT_SETTINGS: Settings = {
   readerMaxComments: 3,
   scoutUrl: '',
   scoutToken: '',
+  telemetry: true,
 };
 
 export const DEFAULT_SCOUT_CFG: ScoutConfig = {
@@ -120,12 +122,22 @@ const DEFAULTS: KV = {
 };
 
 export async function get<K extends keyof KV>(key: K): Promise<KV[K]> {
-  const r = await chrome.storage.local.get(key);
-  return (r[key] ?? DEFAULTS[key]) as KV[K];
+  try {
+    const r = await chrome.storage.local.get(key);
+    return (r[key] ?? DEFAULTS[key]) as KV[K];
+  } catch (e) {
+    track('storage_error', { op: 'get', storage_key: String(key), ...classifyError(e) });
+    throw e;
+  }
 }
 
 export async function set<K extends keyof KV>(key: K, value: KV[K]): Promise<void> {
-  await chrome.storage.local.set({ [key]: value });
+  try {
+    await chrome.storage.local.set({ [key]: value });
+  } catch (e) {
+    track('storage_error', { op: 'set', storage_key: String(key), ...classifyError(e) });
+    throw e;
+  }
 }
 
 export async function getSettings(): Promise<Settings> {
@@ -153,12 +165,22 @@ const LEAD = 'lead:';
 export const leadKey = (u: string) => LEAD + u.toLowerCase();
 
 export async function getLead(username: string): Promise<Lead | undefined> {
-  const r = await chrome.storage.local.get(leadKey(username));
-  return r[leadKey(username)] as Lead | undefined;
+  try {
+    const r = await chrome.storage.local.get(leadKey(username));
+    return r[leadKey(username)] as Lead | undefined;
+  } catch (e) {
+    track('storage_error', { op: 'get_lead', ...classifyError(e) });
+    throw e;
+  }
 }
 
 export async function putLead(lead: Lead): Promise<void> {
-  await chrome.storage.local.set({ [leadKey(lead.username)]: lead });
+  try {
+    await chrome.storage.local.set({ [leadKey(lead.username)]: lead });
+  } catch (e) {
+    track('storage_error', { op: 'put_lead', ...classifyError(e) });
+    throw e;
+  }
 }
 
 export async function patchLead(username: string, patch: Partial<Lead>): Promise<void> {
@@ -167,11 +189,16 @@ export async function patchLead(username: string, patch: Partial<Lead>): Promise
 }
 
 export async function listLeads(): Promise<Lead[]> {
-  const all = await chrome.storage.local.get(null);
-  return Object.entries(all)
-    .filter(([k]) => k.startsWith(LEAD))
-    .map(([, v]) => v as Lead)
-    .sort((a, b) => b.fit - a.fit || b.createdAt - a.createdAt);
+  try {
+    const all = await chrome.storage.local.get(null);
+    return Object.entries(all)
+      .filter(([k]) => k.startsWith(LEAD))
+      .map(([, v]) => v as Lead)
+      .sort((a, b) => b.fit - a.fit || b.createdAt - a.createdAt);
+  } catch (e) {
+    track('storage_error', { op: 'list_leads', ...classifyError(e) });
+    throw e;
+  }
 }
 
 /** Everyone already messaged: the persistent set plus any lead marked sent/replied (covers data from before the set existed). */
@@ -191,9 +218,14 @@ export async function markContacted(username: string): Promise<void> {
 
 /** Remove leads. `unsentOnly` keeps sent/replied leads. Either way, everyone already messaged stays in the contacted set. */
 export async function clearLeads(unsentOnly = false): Promise<void> {
-  const leads = await listLeads();
-  await set('contacted', [...contactedAfterClear(await get('contacted'), leads)]);
-  await chrome.storage.local.remove(unsentOnly ? unsentLeadKeys(leads) : leads.map((l) => leadKey(l.username)));
+  try {
+    const leads = await listLeads();
+    await set('contacted', [...contactedAfterClear(await get('contacted'), leads)]);
+    await chrome.storage.local.remove(unsentOnly ? unsentLeadKeys(leads) : leads.map((l) => leadKey(l.username)));
+  } catch (e) {
+    track('storage_error', { op: 'clear_leads', ...classifyError(e) });
+    throw e;
+  }
 }
 
 // ---- log (written by background only) ----

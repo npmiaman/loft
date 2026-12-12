@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import analytics as an
 from .control import SessionControl
 from .engine import proxy_session_key
 from .agent.attach import PigeonHost
@@ -71,20 +72,47 @@ def interactive(context, pid: int, info: dict, *, home: Path, log: Callable[[str
     host.mount(ctl)
     ctl.start()
     log(f"control channel up for profile {pid}: `pigeon agent attach {pid}` connects the agent")
+    t0, why, mb0 = time.time(), "window_closed", _mb(host)
+    an.track("session_started", profile_id=pid, has_proxy=bool(px), has_central=central is not None, has_start_url=bool(info.get("start_url")),
+             has_exit_ip=bool(ip_val))
     try:
         while not closed.is_set():
             if should_stop():
                 log("stop requested: closing and syncing")
+                why = "stop_requested"
                 break
             try:
                 context.wait_for_event("close", timeout=tick * 1000)  # also pumps Playwright's events
             except PWTimeout:
                 pass
             except Exception:
+                why = "browser_gone"
                 break  # the browser is gone
             if closed.is_set():
                 break
             host.pump(context)
+    except BaseException as e:
+        why = "error"
+        an.capture_exception(e, profile_id=pid, phase="interactive")
+        raise
     finally:
         host.shutdown()  # stop any running agent and persist Pigeon state before the profile is packed and uploaded
         ctl.close()
+        mb1 = _mb(host)
+        an.track("session_ended", profile_id=pid, reason=why, duration_ms=int((time.time() - t0) * 1000),
+                 mb_used_today=mb1, mb_used_session=round(max(0.0, mb1 - mb0), 2) if mb1 is not None and mb0 is not None else None,
+                 daily_mb_cap=_cap(host))
+
+
+def _mb(host):
+    try:
+        return round(float(host.st.mb_used_today()), 2)
+    except Exception:
+        return None
+
+
+def _cap(host):
+    try:
+        return host.st.settings.get("daily_mb_cap") or 0
+    except Exception:
+        return None

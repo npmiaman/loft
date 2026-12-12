@@ -5,6 +5,7 @@ import random
 import re
 import time
 
+from .. import analytics as an
 from . import brain, governor, ops
 from .bridge import Bridge, Stop, clamp, lognormal
 from .central import CentralBrain, Unreachable
@@ -54,6 +55,10 @@ class Agent:
     def record(self, action: str, detail: str = "") -> bool:
         return self.st.record_activity(action, detail, central=self.central)
 
+    def ev(self, event: str, **props) -> None:
+        """Analytics: one event about this account (its Reddit username only ever as a salted hash; never any text)."""
+        an.track(event, surface="agent", account_hash=an.hash_id(self.s.get("my_username")) or None, has_central=self.central is not None, **props)
+
     @property
     def s(self) -> dict:
         return self.st.settings
@@ -90,6 +95,7 @@ class Agent:
         if self.central and fresh:  # don't spend model calls on people the team already reached or is already working on
             names = sorted({e["author"] for e in fresh})
             skip = {k.lower() for k in self.central.seen("dm", names)} | {k.lower() for k in self.central.seen_other("lead", names)}
+            self.st.count("central_dedupe_hits", len(skip))
             if skip:
                 self.st.log("info", f"Skipping {len(skip)} people the team already contacted or queued")
                 fresh = [e for e in fresh if e["author"].lower() not in skip]
@@ -98,6 +104,7 @@ class Agent:
         results = brain.score_items(self._need_llm(), self.st.product,
                                     [{k: e[k] for k in ("id", "kind", "author", "subreddit", "title", "text")} for e in fresh])
         self.st.bump("scanned", len(fresh))
+        self.st.count("leads_scored", len(results))
         by_id = {e["id"]: e for e in fresh}
         for r in results:
             out[r["id"]] = r
@@ -114,6 +121,7 @@ class Agent:
                     cl = None  # a lead claim is a courtesy; the DM claim is the one that must hold
                 if cl is not None:
                     if not cl.ok:
+                        self.st.count("central_dedupe_hits")
                         continue  # someone else queued them first, or they are one of our own accounts
                     self.central.finish(cl, "done")
             self.st.put_lead(dict(username=e["author"], subreddit=e["subreddit"], post_url=e["post_url"],
@@ -121,6 +129,7 @@ class Agent:
                                   reason=r.get("reason", ""), status="queued", source=e.get("source", "browse"), created_at=time.time()))
             if not old:
                 self.st.bump("leads")
+                self.st.count("leads_found")
                 self.st.log("ok", f"Lead u/{e['author']} · fit {r['fit']} · {r.get('reason', '')}")
         return out
 
@@ -139,8 +148,10 @@ class Agent:
             try:
                 claim = self.central.claim("upvote", permalink, target_user=author)
             except Unreachable:
+                self.st.count("central_unreachable")
                 return  # an upvote isn't worth risking a double
             if not claim.ok:
+                self.st.count("central_dedupe_hits")
                 return
         ok = False
         try:
@@ -158,6 +169,7 @@ class Agent:
         if not r.get("comment_fit") or self.opp_drafts >= 5 or any(o["id"] == post["id"] for o in self.st.opportunities):
             return
         if self.central and (self.central.seen("comment", [post["permalink"]]) or post["author"].lower() in self.central.own_usernames()):
+            self.st.count("central_dedupe_hits")
             return  # the team already commented in this thread, or it's one of our own accounts' posts
         if self.s.get("writer") == "claude":  # finding is ours, writing is Claude's: queue the thread with an empty draft
             d = {"comment": "", "why": r.get("reason", "")}
@@ -166,6 +178,7 @@ class Agent:
             if not d.get("comment"):
                 return
         self.opp_drafts += 1
+        self.st.count("comments_drafted")
         self.st.opportunities.insert(0, dict(
             id=post["id"], post_url=REDDIT + post["permalink"], title=post["title"], subreddit=post["subreddit"],
             author=post["author"], draft=d["comment"], why=d.get("why", ""), status="pending", created_at=time.time(),
@@ -181,6 +194,7 @@ class Agent:
             self.st.log("warn", bw["reason"])
             return
         name = sub["name"]
+        self.st.count("subreddits_visited")
         self.st.log("info", f"Browsing r/{name}")
         self.record("action.browse", f"r/{name}")
         self.b.hud(f"🕊 Browsing <b>r/{name}</b>")
@@ -190,11 +204,14 @@ class Agent:
 
         br = self.b.cmd({"cmd": "browse", "maxPosts": 25, "seconds": round(clamp(lognormal(36, 0.35), 18, 85))}, 300)
         posts = br.get("posts") or []
+        self.st.count("posts_read", len(posts))
         self.st.log("info", f"Read {len(posts)} posts in r/{name}")
         self.record("action.browse", f"r/{name} ({len(posts)} posts scanned)")
         if not posts:
             self.st.log("warn", f"No posts could be read in r/{name} — Reddit's DOM may have changed or the page didn't load.")
             self.record("infra.error", f"no posts readable in r/{name}")
+            self.st.count("empty_subreddit_reads")
+            self.ev("agent_page_unreadable", page="subreddit_listing")
             self.snap(f"no-posts-{name}")
             return
 
@@ -214,6 +231,8 @@ class Agent:
             self.b.click_nav(p["permalink"], REDDIT + p["permalink"])
             rp = self.b.cmd({"cmd": "readPost"}, 240)
             dwell = rp.get("dwell") or rp.get("seconds") or 30
+            self.st.count("threads_opened")
+            self.st.count("comments_read", len(rp.get("comments") or []))
             self.record("action.read", f"r/{name}: '{p['title'][:60]}' ({dwell}s)")
             if r["fit"] >= 75:
                 self.maybe_upvote("post", p["permalink"], p["author"])
@@ -233,6 +252,7 @@ class Agent:
             self.b.hud(f"🕊 Reading <b>{p['title'][:40]}…</b>")
             self.b.click_nav(p["permalink"], REDDIT + p["permalink"])
             rp = self.b.cmd({"cmd": "readPost"}, 240)
+            self.st.count("threads_opened")
             self.record("action.read", f"r/{name}: '{p['title'][:60]}' ({rp.get('dwell') or rp.get('seconds') or 30}s)")
             if random.random() < 0.5:
                 self.maybe_upvote("post", p["permalink"], p["author"])
@@ -246,8 +266,10 @@ class Agent:
             try:
                 status = ops.write_message(self.ctx, l)
             except Exception as e:
+                self.st.count("dm_draft_failures")
                 self.st.log("warn", f"Could not write DM for u/{l['username']}: {e}")
                 continue
+            self.st.count("dms_drafted" if status in ("draft", "ready") else "dms_skipped_team")
             self.st.save()
             self.st.log("info", {"draft": "Draft ready for approval", "ready": "Message ready",
                                  "skipped": "Skipped (team already contacted)"}[status] + f": u/{l['username']}")
@@ -255,6 +277,7 @@ class Agent:
     def send_dm(self, lead: dict) -> None:
         u = lead["username"]
         if self.st.contacted.get(u.lower()) is not None:  # this account already messaged them (maybe before a Clear)
+            self.st.count("dms_skipped_already_contacted")
             self.st.patch_lead(u, status="skipped", error="this account already messaged them")
             self.st.log("info", f"Skipped u/{u}: already messaged from this account")
             return
@@ -264,12 +287,16 @@ class Agent:
                 claim = self.central.claim("dm", u, subreddit=lead["subreddit"], title=lead["post_title"],
                                            body=lead["message"], url=lead["post_url"])
             except Unreachable as e:
+                self.ev("central_unreachable", action="dm")
                 self.st.log("error", f"{e}. Not sending, to avoid messaging someone twice.")
                 raise Stop()
             if claim.limit:
+                self.ev("team_limit_hit", kind="dm", scope=claim.limit.get("scope", "team"), cap_count=claim.limit.get("cap"),
+                        used_count=claim.limit.get("used"))
                 self.st.log("warn", f"DM to u/{u} held: {claim.why()}")
                 raise TeamHold(claim.limit.get("scope", "team"), claim.why())
             if not claim.ok:
+                self.st.count("central_dedupe_hits")
                 self.st.patch_lead(u, status="skipped", error=claim.why())
                 self.st.log("info", f"Skipped u/{u}: {claim.why()}")
                 return
@@ -291,33 +318,39 @@ class Agent:
             self.st.log("info", "No chat button; trying the message-compose page")
             self.b.navigate(f"{REDDIT}/message/compose/?to={u}")
             res = self.b.cmd({"cmd": "dm", "text": lead["message"]}, 240)
+        msg = lead.get("message") or ""
         if res.get("ok"):
             self.fails = 0
             self.st.patch_lead(u, status="sent", sent_at=time.time(), error=None)
             governor.record_dm(self.st)
             self.st.bump("dms")
+            self.st.count("dms_sent")
+            self.ev("dm_sent", ok=True, lead_hash=an.hash_id(u), fit=lead.get("fit"), source=lead.get("source"), message_len=len(msg),
+                    word_count=len(msg.split()), daily_dm_count=self.st.get_daily().get("count"), is_warmup=bool(self.s.get("warmup")))
             self.st.log("ok", f"Sent DM to u/{u}")
             return
         code, err = res.get("code"), res.get("error") or res.get("code")
+        self.st.count("dm_failures")
+        self.ev("dm_sent", ok=False, error_kind=str(code or "unknown")[:40], lead_hash=an.hash_id(u), message_len=len(msg))
         self.st.bump("errors")
         self.st.patch_lead(u, status="skipped" if code == "blocked" else "failed", error=err)
         self.st.log("error", f"DM to u/{u} failed: {err}")
         if code not in ("rate-limit", "captcha", "blocked"):
             self.snap(f"dm-{code}")  # a missing button or composer usually means Reddit's markup changed
         if code == "rate-limit":
-            governor.pause_for(self.st, 6 * 3600)
+            governor.pause_for(self.st, 6 * 3600, reason="rate_limit", action="dm")
             self.record("safety.ratelimit", "Reddit rate limiting: paused DMs for 6 hours")
             self.st.log("warn", "Reddit is rate limiting DMs. Paused DMs for 6 hours.")
             raise _Outcome()
         if code == "captcha":
-            governor.pause_for(self.st, 24 * 3600)
+            governor.pause_for(self.st, 24 * 3600, reason="captcha", action="dm")
             self.record("safety.ratelimit", "Captcha shown: paused for 24 hours")
             self.st.log("warn", "Captcha shown. Paused for 24h — solve it by hand in this profile (`pigeon run ID`), then resume.")
             raise _Outcome()
         if code != "blocked":
             self.fails += 1
             if self.fails >= 3:
-                governor.pause_for(self.st, 3600)
+                governor.pause_for(self.st, 3600, reason="repeated_failures", action="dm")
                 self.record("safety.pause", "3 DM failures in a row: paused for 1 hour")
                 self.st.log("warn", "DM flow failed 3 times in a row — Reddit's chat UI may have changed. Stopping. Check the log.")
                 raise _Outcome()
@@ -369,8 +402,10 @@ class Agent:
                 if name:
                     self.s["my_username"] = name
                     self.st.save()
+                    self.ev("reddit_account_identified", ok=True)
                     self.st.log("info", f"Logged in as u/{name}")
             except Exception:
+                self.ev("reddit_account_identified", ok=False, error_kind="not_logged_in")
                 self.st.log("warn", "Couldn't tell which Reddit user this is (not logged in?). Set it: `pigeon agent set ID my_username=NAME`.")
         if self.central and self.s["my_username"]:
             err = self.central.register_account(self.s["my_username"])
@@ -395,6 +430,11 @@ class Agent:
             self.b.navigate(f"{REDDIT}/", settle=(0.5, 3.0, 1.0))
         self.identify()
         end = time.time() + (minutes if minutes is not None else s["session_minutes"]) * 60
+        warm_day = max(0, int((time.time() - (s["warmup_start"] or time.time())) // 86400))
+        self.ev("agent_session_started", mode=mode, session_minutes=minutes if minutes is not None else s["session_minutes"],
+                is_warmup=bool(s["warmup"]), warmup_day=warm_day if s["warmup"] else None, effective_cap=governor.effective_cap(s),
+                enabled_subreddit_count=sum(1 for x in self.st.subreddits if x["enabled"]), has_product=bool(self.st.product),
+                writer=s.get("writer"), dm_mode=s.get("dm_mode"), lead_count=len(self.st.leads), pace=s.get("pace"))
         self.st.log("info", f"Session started ({mode})")
         try:
             if s.get("auto_check_replies", True) and (any(l["status"] == "sent" for l in self.st.leads.values())
@@ -422,6 +462,8 @@ class Agent:
                     self.st.log("warn", bw["reason"])
                     break
                 sub = self.pick_subreddit()
+                if not sub:
+                    self.ev("agent_empty_state", what="no_enabled_subreddit")
                 if not sub:
                     break
                 self.visit_subreddit(sub)
@@ -475,15 +517,19 @@ class Agent:
         if not res.get("ok") and res.get("code") == "no-chat-button":
             self.b.navigate(f"{REDDIT}/message/compose/?to={u}")
             res = self.b.cmd({"cmd": "dm", "text": text}, 240)
+        self.ev("dm_reply_sent", ok=bool(res.get("ok")), error_kind=None if res.get("ok") else str(res.get("code") or "unknown")[:40],
+                lead_hash=an.hash_id(u), message_len=len(text), word_count=len(text.split()),
+                thread_message_count=len(lead.get("thread") or []))
         if not res.get("ok"):
             err = res.get("error") or res.get("code")
             self.st.bump("errors")
             self.st.log("error", f"Reply to u/{u} failed: {err}")
             if res.get("code") == "rate-limit":
-                governor.pause_for(self.st, 6 * 3600)
+                governor.pause_for(self.st, 6 * 3600, reason="rate_limit", action="dm_reply")
             elif res.get("code") == "captcha":
-                governor.pause_for(self.st, 24 * 3600)
+                governor.pause_for(self.st, 24 * 3600, reason="captcha", action="dm_reply")
             raise RuntimeError(f"Reply not sent: {err}")
+        self.st.count("dm_replies_sent")
         # back to 'sent': we spoke last, so the next check_replies picks up their next message
         self.st.patch_lead(u, status="sent", sent_at=time.time(), error=None,
                            thread=[*(lead.get("thread") or []), {"who": "us", "text": text, "at": time.time()}])
@@ -508,6 +554,8 @@ class Agent:
             if not claim.ok:
                 o["status"] = "skipped"
                 self.st.save()
+                self.st.count("central_dedupe_hits")
+                self.ev("comment_posted", ok=False, error_kind="team_already_commented", is_dedupe_hit=True)
                 raise RuntimeError(f"the team already commented in this thread: {claim.who()}")
         ok = False
         try:
@@ -520,6 +568,11 @@ class Agent:
             if ok:
                 governor.record_comment(self.st)
             self.st.save()
+            draft = o.get("draft") or ""
+            self.ev("comment_posted", ok=ok, error_kind=None if ok else str(r.get("code") or "comment_failed")[:40], comment_len=len(draft),
+                    word_count=len(draft.split()), daily_comment_count=self.st.get_daily().get("comments"))
+            if ok:
+                self.st.count("comments_posted")
             if not ok:
                 self.snap("comment-failed")
                 raise RuntimeError(r.get("error") or "Comment failed")
@@ -573,6 +626,11 @@ class Agent:
                 self.st.log("warn", f"Couldn't read the conversation with u/{name}: {e}")
         if sent and not rooms:
             self.snap("chat-no-rooms")  # nothing parsed from the chat list: empty, or the markup changed
+        self.st.count("replies_read", len(found))
+        self.st.count("engagements_found", new_eng)
+        self.ev("replies_checked", awaiting_count=len(sent), chat_room_count=len(rooms), inbox_item_count=len(kids),
+                new_reply_count=len(found), new_engagement_count=new_eng,
+                via_inbox_count=sum(1 for v in found.values() if v == "inbox"), via_chat_count=sum(1 for v in found.values() if v == "chat"))
         self.st.log("info", f"Checked replies: {len(sent)} awaiting, {len(rooms)} chat rooms, {len(found)} new repl{'y' if len(found) == 1 else 'ies'}, "
                             f"{new_eng} new engagement(s)")
         return len(found) + new_eng
@@ -679,6 +737,8 @@ class Agent:
         conv = dict(read_at=time.time(), pm=pm, chat=chat.get("messages") or [], chat_ok=bool(chat.get("ok")),
                     transcript=chat.get("transcript") or "")
         self.st.patch_lead(u, conversation=conv)
+        self.st.count("conversations_read")
+        self.ev("conversation_read", lead_hash=an.hash_id(u), pm_count=len(pm), chat_message_count=len(conv["chat"]), is_chat_ok=conv["chat_ok"])
         self.st.log("info", f"Read the conversation with u/{u}: {len(pm)} private message(s), {len(conv['chat'])} chat message(s)")
         return conv
 
@@ -703,14 +763,16 @@ class Agent:
         self.b.navigate(e["context_url"])
         res = self.b.cmd({"cmd": "replyToComment", "commentId": e["comment_id"], "text": text}, 180)
         self.b.hud("")
+        self.ev("comment_reply_sent", ok=bool(res.get("ok")), error_kind=None if res.get("ok") else str(res.get("code") or "unknown")[:40],
+                engagement_kind=e.get("kind"), reply_len=len(text), word_count=len(text.split()))
         if not res.get("ok"):
             err = res.get("error") or res.get("code")
             self.st.bump("errors")
             self.st.log("error", f"Reply to u/{e['author']} failed: {err}")
             if res.get("code") == "rate-limit":
-                governor.pause_for(self.st, 6 * 3600)
+                governor.pause_for(self.st, 6 * 3600, reason="rate_limit", action="comment_reply")
             elif res.get("code") == "captcha":
-                governor.pause_for(self.st, 24 * 3600)
+                governor.pause_for(self.st, 24 * 3600, reason="captcha", action="comment_reply")
             elif res.get("code") not in ("blocked", "comment-not-found"):
                 self.snap(f"reply-{res.get('code')}")
             raise RuntimeError(f"Reply not posted: {err}")
@@ -723,7 +785,11 @@ class Agent:
         """Read the product's site and build the ICP profile (what the Setup tab's Analyze does)."""
         llm = self._need_llm()
         self.st.log("info", f"Reading {url}")
-        self.st.product = brain.build_profile(llm, url, brain.scrape_site(url), extra)
+        with an.timed("product_analyzed", surface="agent", has_extra=bool(extra), extra_len=len(extra or "")) as t:
+            self.st.product = brain.build_profile(llm, url, brain.scrape_site(url), extra)
+            p = self.st.product or {}
+            t.set(persona_count=len(p.get("personas") or []), pain_phrase_count=len(p.get("painPhrases") or []),
+                  competitor_count=len(p.get("competitors") or []), search_query_count=len(p.get("searchQueries") or []))
         self.st.save()
         self.st.log("ok", f"Product profile: {self.st.product['name']}")
 
@@ -742,6 +808,8 @@ class Agent:
                 s["last_visited"] = old[s["name"].lower()].get("last_visited", 0)
         manual = [s for s in self.st.subreddits if s["reason"] == "added manually" and s["name"].lower() not in {f["name"].lower() for f in found}]
         self.st.subreddits[:] = found + manual
+        self.ev("subreddits_discovered", found_count=len(found), enabled_count=sum(s["enabled"] for s in found), manual_count=len(manual),
+                high_risk_count=sum(1 for s in found if s.get("rules_risk") == "high"))
         self.st.save()
         self.st.log("ok", f"{len(found)} subreddits scored, {sum(s['enabled'] for s in found)} enabled")
 
@@ -775,6 +843,10 @@ class Agent:
                               title=it["postTitle"], text=it["snippet"], post_url=it["postUrl"], post_title=it["postTitle"],
                               source="page") for it in items])
             added = len(self.st.leads) - before
+        self.st.count("leads_found", added)
+        self.ev("page_scanned", item_count=len(items), added_count=added, is_scored=not skip_scoring, has_url=bool(url))
+        if not items:
+            self.ev("agent_empty_state", what="page_scan_nothing")
         self.st.log("ok", f"Page scan: {len(items)} people seen, {added} added to queue")
         return added
 
@@ -802,6 +874,7 @@ class Agent:
             if not claim.ok:
                 raise RuntimeError(claim.why() if (claim.limit or claim.own) else f"the team already posted this: {claim.who()}")
         url = ""
+        posted = False
         try:
             self.b.ready()
             self.st.log("info", f"Submitting a post to r/{sub}: {i['title'][:60]}")
@@ -831,13 +904,19 @@ class Agent:
                 raise RuntimeError("Reddit didn't take the post" + (f": {', '.join(errs)}" if errs else " (no redirect to a new thread within 30s)")
                                    + (f" [{r['unread']}]" if r.get("unread") else ""))
             d["posts"] = d.get("posts", 0) + 1
+            self.st.count("posts_submitted")
+            self.ev("post_submitted", ok=True, title_len=len(i["title"]), body_len=len(i.get("body") or ""), is_forced=force,
+                    rules_risk=(meta or {}).get("rules_risk"))
             self.st.posted.insert(0, dict(id=iid, subreddit=sub, title=i["title"], url=url, at=time.time()))
             self.st.post_ideas[:] = [x for x in self.st.post_ideas if x["id"] != iid]
             self.st.stats["posts"] = self.st.stats.get("posts", 0) + 1
             self.st.save()
             self.st.log("ok", f"Posted in r/{sub}: {url}")
+            posted = True
             return url
         finally:
+            if not posted:
+                self.ev("post_submitted", ok=False, error_kind="not_posted", is_forced=force)
             self.b.hud("")
             if claim:
                 self.central.finish(claim, "done" if url else "failed", "" if url else "not posted")
@@ -900,6 +979,8 @@ class Agent:
             if pg["sample"]:
                 lines.append(f"  sample: {pg['sample']}")
         total = sum(len(pg["checks"]) for pg in pages)
+        self.ev("doctor_ran", page_count=len(pages), check_count=total, failed_count=failed,
+                failed_checks=sorted({c["name"][:40] for pg in pages for c in pg["checks"] if not c["ok"]})[:20])
         lines.append(f"\n{total - failed}/{total} checks passed" + (f"; {failed} failed. Snapshots are in {self.diag_dir}" if failed and self.diag_dir else ""))
         self.st.log("ok" if not failed else "warn", f"Doctor: {total - failed}/{total} checks passed")
         return {"pages": pages, "failed": failed, "out": "\n".join(lines)}

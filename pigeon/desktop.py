@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from collections import deque
 from pathlib import Path
@@ -26,6 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from .cli import BadInput, parse_proxy, proxy_url
+from . import analytics as an
 from . import control
 from .client import Client, PigeonError, load_config, save_config
 
@@ -63,6 +65,8 @@ class Jobs:
     def __init__(self):
         self.procs: dict[str, subprocess.Popen] = {}
         self.logs: dict[str, deque] = {}
+        self.started: dict[str, float] = {}  # for analytics: how long each run lasted
+        self.stopping: set[str] = set()
 
     def start(self, key: str, args: list[str]) -> None:
         if key in self.procs and self.procs[key].poll() is None:
@@ -75,13 +79,25 @@ class Jobs:
         p = subprocess.Popen(self_cmd(*args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                              start_new_session=True)  # own process group: our SIGINT reaches only it
         self.procs[key] = p
+        self.started[key] = time.time()
         log = self.logs[key] = deque(maxlen=50)
 
         def pump():
+            lines = 0
             for line in p.stdout:
+                lines += 1
                 if "LeakWarning" not in line and "i_know_what_im_doing" not in line:
                     log.append(line.rstrip())
-            log.append(f"exited ({p.wait()})")
+            code = p.wait()
+            log.append(f"exited ({code})")
+            ms = int((time.time() - self.started.get(key, time.time())) * 1000)
+            if key.startswith("run-"):
+                an.track("profile_run_exited", profile_id=int(key[4:]), exit_code=code, ok=code == 0, duration_ms=ms,
+                         is_stopped_by_user=key in self.stopping, log_line_count=lines)
+            else:
+                an.track("browser_install_finished" if key == "fetch" else "job_finished", job=key, exit_code=code, ok=code == 0,
+                         duration_ms=ms)
+            self.stopping.discard(key)
 
         threading.Thread(target=pump, daemon=True).start()
 
@@ -89,6 +105,7 @@ class Jobs:
         p = self.procs.get(key)
         if not p or p.poll() is not None:
             raise HTTPException(404, "not running on this machine")
+        self.stopping.add(key)
         if key.startswith("run-"):
             from .engine import request_stop
             request_stop(int(key[4:]))  # run loop sees it, closes the browser, syncs, exits
@@ -178,6 +195,8 @@ def reddit_signed_in(data_dir: Path) -> Optional[bool]:
 def make_app() -> FastAPI:
     app = FastAPI()
     jobs = Jobs()
+    an.set_surface("desktop_api")
+    person: dict = {}  # the signed-in person's analytics properties, for GET /api/telemetry/config
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -197,6 +216,117 @@ def make_app() -> FastAPI:
             return JSONResponse({"detail": e.detail}, e.status)
         except BadInput as e:
             return JSONResponse({"detail": str(e)}, 400)
+
+    # Analytics: one `api_request` per /api and /v1 call (route template, never the raw path). Polled reads are folded: the first, then
+    # at most one a minute per route, carrying how many polls it stands for. Errors are always sent.
+    POLLED = {"/api/state", "/api/profiles/{pid}/pigeon/status", "/v1/profiles/{pid}/status", "/api/extension", "/api/auth/status"}
+    polls: dict[str, list] = {}  # route -> [last sent, polls since]
+
+    def api_event(request: Request, status: int, t0: float) -> None:
+        path = request.url.path
+        if not (path.startswith("/api/") or path.startswith("/v1/")) or path.startswith("/api/telemetry"):
+            return
+        route = getattr(request.scope.get("route"), "path", None) or "unmatched"
+        extra: dict = {}
+        if request.method == "GET" and route in POLLED and status < 400:
+            last = polls.setdefault(route, [0.0, 0])
+            last[1] += 1
+            if time.time() - last[0] < 60:
+                return
+            extra["poll_count"], last[0], last[1] = last[1], time.time(), 0
+        an.track("api_request", method=request.method, route=route, status=status, ok=status < 400,
+                 duration_ms=int((time.perf_counter() - t0) * 1000), api="automation" if path.startswith("/v1/") else "ui", **extra)
+
+    @app.middleware("http")
+    async def analytics_mw(request: Request, call_next):
+        t0, status = time.perf_counter(), 500
+        try:
+            resp = await call_next(request)
+            status = resp.status_code
+            return resp
+        finally:
+            try:
+                api_event(request, status, t0)
+            except Exception:
+                pass
+
+    def identify(c: Client, me: Optional[dict] = None) -> None:
+        """Tie analytics to the signed-in person and their team. In a thread: it may ask the server, and must never slow the UI."""
+        if not an.enabled() or not c.token:
+            return
+
+        def go():
+            try:
+                m = me or c.me()
+                teams = m.get("teams") or []
+                tid = load_config().get("team")
+                t = next((x for x in teams if x["id"] == tid), teams[0] if teams else None) or {}
+                person.clear()
+                person.update(email=m.get("email"), name=m.get("name"), role=t.get("role"), team_id=t.get("id"), team_name=t.get("name"),
+                              team_count=len(teams), plan_browsers=_browsers(), server_host_hash=an.host_hash(c.server))
+                an.identify(m.get("id"), c.server, person)
+                if t:
+                    g: dict = {"name": t.get("name"), "plan_browsers": _browsers()}
+                    try:
+                        g["member_count"] = len(c.members(t["id"]))
+                        g["profile_count"] = len(c.j("GET", f"/teams/{t['id']}/profiles"))
+                    except Exception:
+                        pass
+                    an.group(t["id"], c.server, g)
+            except Exception:
+                pass
+
+        threading.Thread(target=go, daemon=True).start()
+
+    try:
+        if load_config().get("token"):
+            identify(Client(persist=True))  # already signed in when the app starts
+    except Exception:
+        pass
+
+    # ------------------------------------------------------------ telemetry (docs/ANALYTICS.md)
+    @app.get("/api/telemetry/config")
+    def telemetry_config():
+        return an.config_for_client(person)
+
+    @app.post("/api/telemetry")
+    def telemetry_ingest(body: dict):
+        events = body.get("events") if isinstance(body, dict) else None
+        if not isinstance(events, list):
+            raise HTTPException(400, "events must be a list")
+        if len(events) > an.MAX_INGEST:
+            raise HTTPException(413, f"at most {an.MAX_INGEST} events per call")
+        return {"ok": True, "accepted": an.ingest(events)}
+
+    @app.api_route("/ingest/{rest:path}", methods=["GET", "POST"])
+    async def telemetry_proxy(rest: str, request: Request):
+        """posthog-js in the dashboard talks to PostHog through here: ad blockers drop requests to posthog.com, not to this
+        app. Forwards only to the configured PostHog host (or its assets host), never through a proxy, and only when on."""
+        if not an.enabled():
+            return Response(status_code=204)
+        host = an._host()
+        if rest.startswith(("static/", "array/")):
+            host = host.replace("://us.i.", "://us-assets.i.").replace("://eu.i.", "://eu-assets.i.")
+        headers = {k: v for k, v in request.headers.items() if k.lower() in ("content-type", "content-encoding", "user-agent")}
+        import httpx
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=20) as hc:
+                r = await hc.request(request.method, f"{host}/{rest}", params=request.query_params, content=await request.body(), headers=headers)
+        except httpx.HTTPError:
+            return Response(status_code=502)
+        keep = {k: v for k, v in r.headers.items() if k.lower() in ("content-type", "cache-control")}
+        return Response(r.content, r.status_code, keep)
+
+    @app.post("/api/telemetry/opt")
+    def telemetry_opt(body: dict):
+        on = bool(body.get("enabled"))
+        if not on:
+            an.track("telemetry_opted_out")  # the last event this install sends
+            an.flush(1.0)
+        an.opt(on)
+        if on:
+            an.track("telemetry_opted_in")
+        return {"ok": True, "enabled": an.enabled()}
 
     def client() -> Client:
         c = Client(persist=True)
@@ -218,6 +348,10 @@ def make_app() -> FastAPI:
         cfg = load_config()
         cfg["team"] = tid
         save_config(cfg)
+        try:
+            identify(Client(persist=True))  # the team group follows the switch
+        except Exception:
+            pass
 
     def reddit_start(url: str | None) -> str:
         from .reddit_only import check_start_url
@@ -226,7 +360,16 @@ def make_app() -> FastAPI:
         except ValueError as e:
             raise BadInput(str(e))
 
-    def new_profile(c: Client, tid: int, body: NewProfile) -> dict:
+    def new_profile(c: Client, tid: int, body: NewProfile, source: str = "ui") -> dict:
+        with an.timed("profile_created", source=source, os=body.os or "default", has_proxy=bool(body.proxy.strip()),
+                      has_proxy_name=bool(body.proxy_name.strip()), has_start_url=bool(body.start_url.strip()),
+                      has_notes=bool(body.notes.strip()), notes_len=len(body.notes), tag_count=len(body.tags), canvas=body.canvas or "default",
+                      proxy_scheme=(body.proxy.split("://")[0] if "://" in body.proxy else ("http" if body.proxy.strip() else None))) as t:
+            out = _new_profile(c, tid, body, t)
+            t.set(profile_id=out.get("id"))
+            return out
+
+    def _new_profile(c: Client, tid: int, body: NewProfile, t: an.timed) -> dict:
         from . import extension, proxy_pool
         from .engine import default_canvas, host_os, new_fingerprint
         extension.require()  # a profile can't be created before the Pigeon extension is installed
@@ -237,20 +380,31 @@ def make_app() -> FastAPI:
         body.start_url = reddit_start(body.start_url)
         os_name = body.os or host_os()
         proxy = parse_proxy(body.proxy or None)
+        manual = proxy is not None
         try:
             if proxy is None:
                 proxy = proxy_pool.allocate_proxy(existing)
             elif os.environ.get("PIGEON_UNIQUE_IP") == "1":
                 proxy_pool.validate_proxy_assignment(proxy, existing)
         except proxy_pool.ProxyPoolError as e:
+            t.set(error_kind="proxy_pool")
             raise HTTPException(409, str(e))
+        t.set(proxy_source="manual" if manual else ("pool" if proxy else "none"), existing_profile_count=len(existing), os=os_name)
         if proxy and body.proxy_name.strip():
             proxy["name"] = body.proxy_name.strip()[:60]  # kept inside the encrypted proxy; the launcher only passes server/user/password
         return c.create_profile(tid, name=body.name, os=os_name, proxy=proxy,
                                 start_url=body.start_url, notes=body.notes, tags=body.tags,
                                 canvas=body.canvas or default_canvas(os_name), fingerprint=new_fingerprint(os_name))
 
-    def bulk(c: Client, tid: int, body: BulkIn) -> list:
+    def bulk(c: Client, tid: int, body: BulkIn, api: str = "ui") -> list:
+        with an.timed("profile_bulk_created", api=api, requested_count=body.count, proxy_count=len([p for p in body.proxies if p.strip()]),
+                      tag_count=len(body.tags), os=body.os or "default", has_start_url=bool(body.start_url.strip()),
+                      canvas=body.canvas or "default") as t:
+            out = _bulk(c, tid, body)
+            t.set(created_count=len(out))
+            return out
+
+    def _bulk(c: Client, tid: int, body: BulkIn) -> list:
         from . import extension, proxy_pool
         from .engine import bulk_create
         extension.require()
@@ -277,7 +431,13 @@ def make_app() -> FastAPI:
         return bulk_create(c, tid, body.count, name=body.name, os_name=os_name, proxies=proxies, tags=body.tags,
                            start_url=body.start_url, canvas=body.canvas or default_canvas(os_name))
 
-    def patch(c: Client, pid: int, body: EditProfile) -> dict:
+    def patch(c: Client, pid: int, body: EditProfile, api: str = "ui") -> dict:
+        changed = sorted(k for k, v in body.model_dump().items() if v is not None)
+        with an.timed("profile_edited", api=api, profile_id=pid, fields_changed=changed, field_count=len(changed),
+                      is_proxy_cleared=body.proxy is not None and not body.proxy.strip(), tag_count=len(body.tags or [])):
+            return _patch(c, pid, body)
+
+    def _patch(c: Client, pid: int, body: EditProfile) -> dict:
         if body.start_url is not None:
             body.start_url = reddit_start(body.start_url)
         f: dict[str, Any] = {k: v for k, v in dict(name=body.name, start_url=body.start_url, notes=body.notes,
@@ -474,16 +634,24 @@ def make_app() -> FastAPI:
             Path(ca).write_text(body.ca.strip() + "\n")
         probe_server(body.server, ca)  # a wrong address fails here, with a plain reason
         c = Client(server=body.server, token="", persist=True, ca=ca)
-        out = c.register(body.email, body.password, body.name, body.invite or None) if body.signup \
-            else c.login(body.email, body.password)
+        with an.timed("user_registered" if body.signup else "user_logged_in", has_ca=bool(ca), has_invite=bool(body.invite),
+                      has_name=bool(body.name.strip()), is_local_server=_local(body.server)) as t:
+            out = c.register(body.email, body.password, body.name, body.invite or None) if body.signup \
+                else c.login(body.email, body.password)
+            t.set(has_team=bool(out.get("team_id")))
         cfg = load_config()
         cfg["team"] = out.get("team_id")
         save_config(cfg)
+        identify(c)
         return {"ok": True}
 
     @app.patch("/api/me")
     def set_my_name(body: dict):
-        return client().set_name(str(body.get("name") or ""))
+        with an.timed("user_name_changed", name_len=len(str(body.get("name") or ""))):
+            out = client().set_name(str(body.get("name") or ""))
+        if isinstance(out, dict) and person:
+            person["name"] = out.get("name")
+        return out
 
     @app.post("/api/logout")
     def logout():
@@ -491,35 +659,43 @@ def make_app() -> FastAPI:
         for k in ("token", "vault_key", "keys"):
             cfg.pop(k, None)
         save_config(cfg)
+        an.track("user_logged_out")
+        an.reset()
+        person.clear()
         return {"ok": True}
 
     @app.post("/api/teams")
     def new_team(body: dict):
         c = client()
-        t = c.create_team(body["name"])
+        with an.timed("team_created", name_len=len(str(body.get("name") or ""))):
+            t = c.create_team(body["name"])
         set_team(t["id"])
         # One browser profile to start with, so first run is "sign in to Reddit", not a form. Only one: more is the user's choice.
         # Without the Pigeon extension no profile can be created yet, so the team starts empty and "Add an account" asks to install it first.
         from . import extension
         if not extension.gate_on() or extension.status()["installed"]:
-            new_profile(c, t["id"], NewProfile(name="My Reddit account", start_url="https://www.reddit.com/login"))
+            new_profile(c, t["id"], NewProfile(name="My Reddit account", start_url="https://www.reddit.com/login"), source="starter")
         return t
 
     @app.post("/api/team/{tid}")
     def use_team(tid: int):
         set_team(tid)
+        an.track("team_switched", team_id=tid)
         return {"ok": True}
 
     @app.post("/api/join")
     def join(body: dict):
         c = client()
         code = str(body.get("code") or "").strip()
-        try:
-            out = c.accept(code)
-        except PigeonError as e:
-            if e.status != 409:
-                raise
-            out = _adopt_key(c, code)  # already a member, but this device has no key: the code is used for its key part
+        with an.timed("team_joined", has_key_part="." in code) as t:
+            try:
+                out = c.accept(code)
+                t.set(is_already_member=False, role=out.get("role"))
+            except PigeonError as e:
+                if e.status != 409:
+                    raise
+                out = _adopt_key(c, code)  # already a member, but this device has no key: the code is used for its key part
+                t.set(is_already_member=True, is_key_adopted=True)
         set_team(out["team_id"])
         return out
 
@@ -556,7 +732,8 @@ def make_app() -> FastAPI:
     @app.post("/api/extension/install")
     def ext_install():
         from . import extension
-        return extension.install()
+        with an.timed("extension_installed", api="ui"):
+            return extension.install()
 
     @app.get("/v1/extension")
     def v1_ext_status():
@@ -566,7 +743,8 @@ def make_app() -> FastAPI:
     @app.post("/v1/extension/install")
     def v1_ext_install():
         from . import extension
-        return extension.install()
+        with an.timed("extension_installed", api="automation"):
+            return extension.install()
 
     @app.post("/api/profiles")
     def create(body: NewProfile):
@@ -584,7 +762,8 @@ def make_app() -> FastAPI:
 
     @app.delete("/api/profiles/{pid}")
     def delete(pid: int):
-        return client().delete_profile(pid)
+        with an.timed("profile_deleted", profile_id=pid, api="ui"):
+            return client().delete_profile(pid)
 
     OPEN_ON = {"reddit_login": "https://www.reddit.com/login"}  # pages a launch may open on instead of the start page
 
@@ -595,12 +774,20 @@ def make_app() -> FastAPI:
         page = (body or {}).get("open")
         if page is not None and page not in OPEN_ON:
             raise HTTPException(400, "unknown page to open")
-        jobs.start(f"run-{pid}", ["run", str(pid)] + (["--url", OPEN_ON[page]] if page else []))
+        with an.timed("profile_run_started", profile_id=pid, where="local", api="ui", open_page=page,
+                      running_count=sum(1 for k in list(jobs.procs) if k.startswith("run-") and jobs.alive(k))):
+            jobs.start(f"run-{pid}", ["run", str(pid)] + (["--url", OPEN_ON[page]] if page else []))
         return {"ok": True}
+
+    def stopped(pid: int, api: str) -> None:
+        k = f"run-{pid}"
+        an.track("profile_stopped", profile_id=pid, api=api, ok=True,
+                 run_duration_ms=int((time.time() - jobs.started[k]) * 1000) if k in jobs.started else None)
 
     @app.post("/api/profiles/{pid}/stop")
     def stop(pid: int):
         jobs.stop(f"run-{pid}")
+        stopped(pid, "ui")
         return {"ok": True}
 
     @app.post("/api/profiles/{pid}/cloud")
@@ -610,25 +797,33 @@ def make_app() -> FastAPI:
         c = client()
         rs = c.runners(team(c))
         r = next((x for x in rs if x["id"] == body.get("runner_id")), rs[0] if rs else None)
-        if not r:
-            raise HTTPException(400, "no cloud runners in this team")
-        return start_cloud_session(c, pid, r)
+        with an.timed("profile_run_started", profile_id=pid, where="cloud", runner_count=len(rs), has_runner_choice="runner_id" in body,
+                      api=body.get("_api", "ui")) as t:
+            if not r:
+                t.set(error_kind="no_runner")
+                raise HTTPException(400, "no cloud runners in this team")
+            return start_cloud_session(c, pid, r)
 
     @app.post("/api/profiles/{pid}/unlock")
     def unlock(pid: int):
-        return client().unlock(pid, force=True)
+        with an.timed("profile_force_unlocked", profile_id=pid):
+            return client().unlock(pid, force=True)
 
     @app.get("/api/profiles/{pid}/shares")
     def shares(pid: int):
-        return client().shares(pid)
+        out = client().shares(pid)
+        an.track("profile_shares_viewed", profile_id=pid, share_count=len(out))
+        return out
 
     @app.post("/api/profiles/{pid}/shares")
     def share(pid: int, body: dict):
-        return client().share(pid, int(body["user_id"]), body.get("level", "run"))
+        with an.timed("profile_shared", profile_id=pid, level=body.get("level", "run")):
+            return client().share(pid, int(body["user_id"]), body.get("level", "run"))
 
     @app.delete("/api/profiles/{pid}/shares/{uid}")
     def unshare(pid: int, uid: int):
-        return client().unshare(pid, uid)
+        with an.timed("profile_unshared", profile_id=pid):
+            return client().unshare(pid, uid)
 
     @app.post("/api/proxy/test")
     def test_proxy(body: dict):
@@ -637,21 +832,27 @@ def make_app() -> FastAPI:
         proxy = parse_proxy(str(body.get("proxy") or "").strip() or None)
         if not proxy:
             raise HTTPException(400, "Enter the proxy's host and port.")
+        t0 = time.perf_counter()
         r = engine.check_proxy(proxy, timeout=10, samples=2)
+        ev = dict(ok=bool(r.get("ok")), latency_ms=r.get("ms"), duration_ms=int((time.perf_counter() - t0) * 1000),
+                  proxy_scheme=(proxy.get("server") or "").split("://")[0] or None, has_proxy_auth=bool(proxy.get("username")))
         if r.get("ok"):
+            an.track("proxy_tested", **ev, is_stable=bool(r.get("stable", True)), is_ipv6=bool(r.get("ipv6")))
             return {k: r[k] for k in ("ok", "ip", "ms", "stable") if k in r} | ({"warning": "The exit IP changes between connections, so sites would see different IPs."} if not r.get("stable", True) else {})
         err = r.get("error", "")
         if "407" in err or "auth" in err.lower():
-            msg = "The proxy rejected the username or password."
+            msg, kind = "The proxy rejected the username or password.", "auth_rejected"
         elif "timeout" in err.lower():
-            msg = "The proxy didn't answer in time. Check the host and port, or try again."
+            msg, kind = "The proxy didn't answer in time. Check the host and port, or try again.", "timeout"
         else:
-            msg = "Couldn't connect through this proxy. Check the host, port, username and password."
+            msg, kind = "Couldn't connect through this proxy. Check the host, port, username and password.", "connect_failed"
+        an.track("proxy_tested", **ev, error_kind=kind)
         return {"ok": False, "error": msg}
 
     @app.get("/api/profiles/{pid}/proxy")
     def get_proxy(pid: int):
         p = client().profile(pid).get("proxy")
+        an.track("profile_proxy_revealed", profile_id=pid, has_proxy=bool(p), has_proxy_name=bool((p or {}).get("name")))
         return {"proxy": proxy_url(p), "name": (p or {}).get("name", "")}
 
     @app.post("/api/profiles/{pid}/cookies")
@@ -659,20 +860,32 @@ def make_app() -> FastAPI:
         from .engine import import_cookies, parse_cookies
         if jobs.alive(f"run-{pid}"):
             raise HTTPException(409, "stop the profile first")
-        return import_cookies(client(), pid, parse_cookies(body["text"]), log=lambda m: None)
+        raw = str(body["text"])
+        with an.timed("cookies_imported", profile_id=pid, api="ui", format=_cookie_format(raw)) as t:
+            cookies = parse_cookies(raw)
+            t.set(cookie_count=len(cookies), reddit_cookie_count=_reddit_count(cookies))
+            return import_cookies(client(), pid, cookies, log=lambda m: None)
 
-    @app.get("/api/profiles/{pid}/cookies")
-    def cookies_out(pid: int):
+    def export_cookies_for(pid: int, api: str) -> list:
         from .engine import export_cookies
         if jobs.alive(f"run-{pid}"):
             raise HTTPException(409, "stop the profile first")
-        return export_cookies(client(), pid, log=lambda m: None)
+        with an.timed("cookies_exported", profile_id=pid, api=api) as t:
+            out = export_cookies(client(), pid, log=lambda m: None)
+            t.set(cookie_count=len(out), reddit_cookie_count=_reddit_count(out))
+            return out
+
+    @app.get("/api/profiles/{pid}/cookies")
+    def cookies_out(pid: int):
+        return export_cookies_for(pid, "ui")
 
     @app.post("/api/profiles/{pid}/export")
     def export(pid: int, body: dict):
         from .engine import export_bundle
         c = client()
-        blob = export_bundle(c, pid, body.get("passphrase") or None)
+        with an.timed("profile_exported", profile_id=pid, has_passphrase=bool(body.get("passphrase"))) as t:
+            blob = export_bundle(c, pid, body.get("passphrase") or None)
+            t.set(size_bytes=len(blob))
         name = c.profile(pid)["name"].replace('"', "")
         return Response(blob, media_type="application/octet-stream",
                         headers={"Content-Disposition": f'attachment; filename="{name}.pigeonprofile"'})
@@ -681,42 +894,51 @@ def make_app() -> FastAPI:
     def import_(body: dict):
         from .engine import import_bundle
         c = client()
-        return import_bundle(c, team(c), base64.b64decode(body["data"]), body.get("passphrase") or None,
-                             body.get("name") or None)
+        data = base64.b64decode(body["data"])
+        with an.timed("profile_imported", size_bytes=len(data), has_passphrase=bool(body.get("passphrase")), has_name=bool(body.get("name"))):
+            return import_bundle(c, team(c), data, body.get("passphrase") or None, body.get("name") or None)
 
     @app.post("/api/templates")
     def add_template(body: TemplateIn):
         parse_proxy(body.proxy or None)
         c = client()
-        return c.add_template(team(c), body.name, body.model_dump(exclude={"name"}))
+        with an.timed("template_created", os=body.os, has_proxy=bool(body.proxy.strip()), has_start_url=bool(body.start_url.strip()),
+                      tag_count=len(body.tags), canvas=body.canvas):
+            return c.add_template(team(c), body.name, body.model_dump(exclude={"name"}))
 
     @app.delete("/api/templates/{xid}")
     def del_template(xid: int):
-        return client().delete_template(xid)
+        with an.timed("template_deleted"):
+            return client().delete_template(xid)
 
     @app.post("/api/runners")
     def add_runner(body: dict):
         c = client()
-        return c.add_runner(team(c), body["name"], body["url"], body["key"])
+        with an.timed("runner_added", is_https=str(body.get("url", "")).startswith("https://")):
+            return c.add_runner(team(c), body["name"], body["url"], body["key"])
 
     @app.delete("/api/runners/{rid}")
     def del_runner(rid: int):
-        return client().delete_runner(rid)
+        with an.timed("runner_deleted"):
+            return client().delete_runner(rid)
 
     @app.post("/api/invite")
     def invite(body: dict):
         c = client()
-        return c.invite(team(c), body.get("role", "member"))
+        with an.timed("member_invited", role=body.get("role", "member")):
+            return c.invite(team(c), body.get("role", "member"))
 
     @app.post("/api/members/{uid}/role")
     def role(uid: int, body: dict):
         c = client()
-        return c.set_role(team(c), uid, body["role"])
+        with an.timed("member_role_changed", role=body.get("role")):
+            return c.set_role(team(c), uid, body["role"])
 
     @app.delete("/api/members/{uid}")
     def kick(uid: int):
         c = client()
-        return c.remove_member(team(c), uid)
+        with an.timed("member_removed"):
+            return c.remove_member(team(c), uid)
 
     # ------------------------------------------------------------ Pigeon (see pigeon/agent)
     def _session(pid: int, method: str, path: str, body: dict | None = None, timeout: float = 130) -> dict:
@@ -732,21 +954,30 @@ def make_app() -> FastAPI:
 
     @app.post("/api/profiles/{pid}/pigeon/op")
     def pigeon_op(pid: int, body: dict):
-        return _session(pid, "POST", "/pigeon/op", {"op": body.get("op"), "args": body.get("args") or {}})
+        args = body.get("args") or {}
+        with an.timed("agent_op_requested", profile_id=pid, op=str(body.get("op") or ""),
+                      arg_names=sorted(args)[:20] if isinstance(args, dict) else []):
+            return _session(pid, "POST", "/pigeon/op", {"op": body.get("op"), "args": args})
 
     @app.post("/api/profiles/{pid}/pigeon/job")
     def pigeon_job(pid: int, body: dict):
-        return _session(pid, "POST", "/pigeon/job", {"kind": body.get("kind"), "args": body.get("args") or {}})
+        args = body.get("args") or {}
+        with an.timed("agent_job_requested", profile_id=pid, job_kind=str(body.get("kind") or ""),
+                      arg_names=sorted(args)[:20] if isinstance(args, dict) else []):
+            return _session(pid, "POST", "/pigeon/job", {"kind": body.get("kind"), "args": args})
 
     @app.post("/api/profiles/{pid}/pigeon/stop")
     def pigeon_stop(pid: int):
-        return _session(pid, "POST", "/pigeon/stop")
+        with an.timed("agent_stop_requested", profile_id=pid):
+            return _session(pid, "POST", "/pigeon/stop")
 
     @app.post("/api/profiles/{pid}/pigeon")  # kept for the small attach/stop controls on the profile row
     def pigeon(pid: int, body: dict):
         if body.get("action") == "stop":
-            return _session(pid, "POST", "/pigeon/stop")
-        return _session(pid, "POST", "/pigeon/start", {"mode": body.get("mode", "find")})
+            with an.timed("agent_stop_requested", profile_id=pid):
+                return _session(pid, "POST", "/pigeon/stop")
+        with an.timed("agent_start_requested", profile_id=pid, mode=str(body.get("mode", "find"))):
+            return _session(pid, "POST", "/pigeon/start", {"mode": body.get("mode", "find")})
 
     @app.get("/api/pigeon/brain")
     def pigeon_brain(days: float = 14, limit: int = 40):
@@ -755,6 +986,8 @@ def make_app() -> FastAPI:
         tid = team(c)
         cfg = c.pigeon_config(tid)
         setup = cfg["setup"] or {}
+        an.track("shared_memory_viewed", days=days, limit=limit, subreddit_count=len(setup.get("subreddits") or []),
+                 has_product=bool((setup.get("product") or {}).get("name")))
         return {"summary": c.pigeon_summary(tid, days), "events": c.pigeon_events(tid, days=days, limit=limit),
                 "accounts": c.pigeon_accounts(tid),
                 "team_setup": {"version": cfg["version"], "product": (setup.get("product") or {}).get("name"),
@@ -776,37 +1009,47 @@ def make_app() -> FastAPI:
         if not key:
             raise HTTPException(400, "Paste the key first.")
         if len(key) < 8 or any(ch.isspace() for ch in key):
+            an.track("settings_changed", setting="ai_key", ok=False, error_kind="invalid")
             raise HTTPException(400, "That doesn't look like an API key.")
         save_key(key)
+        an.track("settings_changed", setting="ai_key", ok=True, is_set=True)
         return {"ok": True}
 
     @app.delete("/api/pigeon/key")
     def pigeon_key_clear():
         from .agent.state import save_key
         save_key("")
+        an.track("settings_changed", setting="ai_key", ok=True, is_set=False)
         return {"ok": True}
 
     @app.get("/api/rotate-key/preview")
     def rotate_preview():
         c = client()
-        return c.rotation_preview(team(c))
+        out = c.rotation_preview(team(c))
+        an.track("team_key_rotation_previewed")
+        return out
 
     @app.post("/api/rotate-key")
     def rotate_key():
         from .client import rotate_team_key
         c = client()
-        return rotate_team_key(c, team(c), log=lambda m: None)
+        with an.timed("team_key_rotated"):
+            return rotate_team_key(c, team(c), log=lambda m: None)
 
     @app.get("/api/overview")
     def overview():
         c = client()
-        return c.overview(team(c))
+        out = c.overview(team(c))
+        an.track("overview_viewed")
+        return out
 
     @app.post("/api/backup")
     def backup(body: dict):
         from .engine import export_team
         c = client()
-        blob = export_team(c, team(c), body["passphrase"], log=lambda m: None)
+        with an.timed("team_backup_exported") as t:
+            blob = export_team(c, team(c), body["passphrase"], log=lambda m: None)
+            t.set(size_bytes=len(blob))
         return Response(blob, media_type="application/octet-stream",
                         headers={"Content-Disposition": 'attachment; filename="pigeon-team-backup.pigeonbackup"'})
 
@@ -814,7 +1057,11 @@ def make_app() -> FastAPI:
     def restore(body: dict):
         from .engine import import_team
         c = client()
-        return import_team(c, team(c), base64.b64decode(body["data"]), body["passphrase"], log=lambda m: None)
+        data = base64.b64decode(body["data"])
+        with an.timed("team_backup_restored", size_bytes=len(data)) as t:
+            out = import_team(c, team(c), data, body["passphrase"], log=lambda m: None)
+            t.set(profile_count=out.get("profiles"), template_count=out.get("templates"))
+            return out
 
     # ------------------------------------------------------------ review: every draft message waiting, across accounts
     REVIEW_OPS = ("lead_approve", "lead_edit", "lead_skip")  # all the Review page may do to an account's data
@@ -846,6 +1093,8 @@ def make_app() -> FastAPI:
                             reason=l.get("reason", ""), message=l.get("message", ""), status=l["status"], created_at=l.get("created_at", 0))
                        for l in rows]
         drafts.sort(key=lambda d: (-d["fit"], -d["created_at"]))
+        an.track("review_viewed", draft_count=len(drafts), not_here_count=len(not_here),
+                 account_count=len({d["profile_id"] for d in drafts}))
         return {"drafts": drafts, "not_here": not_here}
 
     @app.post("/api/review/{pid}/op")
@@ -857,14 +1106,19 @@ def make_app() -> FastAPI:
         op, args = body.get("op"), body.get("args") or {}
         if op not in REVIEW_OPS:
             raise HTTPException(400, "That isn't something Review can do.")
-        if control.is_live(pid):
-            return _session(pid, "POST", "/pigeon/op", {"op": op, "args": args})
-        return with_state(client(), pid, lambda st: ops.run_state_op(ops.Ctx(st), op, args), home=engine.PROFILES)
+        live = control.is_live(pid)
+        msg_len = len(str(args.get("message") or "")) if isinstance(args, dict) else 0
+        with an.timed("review_action", profile_id=pid, op=op, is_live=live, is_edited=msg_len > 0, message_len=msg_len):
+            if live:
+                return _session(pid, "POST", "/pigeon/op", {"op": op, "args": args})
+            return with_state(client(), pid, lambda st: ops.run_state_op(ops.Ctx(st), op, args), home=engine.PROFILES)
 
     @app.get("/api/audit")
     def audit(category: Optional[str] = None, profile_id: Optional[int] = None):
         c = client()
-        return c.audit(team(c), 200, category=category, profile_id=profile_id)
+        out = c.audit(team(c), 200, category=category, profile_id=profile_id)
+        an.track("audit_viewed", category=category, has_profile_filter=profile_id is not None, row_count=len(out))
+        return out
 
     @app.get("/api/audit/counts")
     def audit_counts():
@@ -874,7 +1128,9 @@ def make_app() -> FastAPI:
     @app.post("/api/audit")
     def post_audit_route(body: dict):
         c = client()
-        return c.post_audit(team(c), body["action"], profile_id=body.get("profile_id"), detail=body.get("detail", ""))
+        with an.timed("audit_posted", action=str(body.get("action") or ""), has_profile=body.get("profile_id") is not None,
+                      detail_len=len(str(body.get("detail") or ""))):
+            return c.post_audit(team(c), body["action"], profile_id=body.get("profile_id"), detail=body.get("detail", ""))
 
     @app.get("/api/logging")
     def get_logging():
@@ -885,15 +1141,21 @@ def make_app() -> FastAPI:
     def put_logging(body: dict):
         c = client()
         cfg = body.get("config", body)
-        return c.set_logging_config(team(c), cfg)
+        names = sorted(cfg)[:50] if isinstance(cfg, dict) else []
+        with an.timed("settings_changed", setting="logging", keys=names, key_count=len(names),
+                      preset=cfg.get("preset") if isinstance(cfg, dict) and isinstance(cfg.get("preset"), str) else None,
+                      enabled_count=sum(1 for v in cfg.values() if v is True) if isinstance(cfg, dict) else 0):
+            return c.set_logging_config(team(c), cfg)
 
     @app.get("/api/apikey")
     def get_api_key(request: Request):
+        an.track("automation_key_viewed")
         return {"key": api_key(), "base": f"http://{request.headers.get('host') or '127.0.0.1:4410'}/v1"}  # the port this app is on
 
     @app.post("/api/browser/install")
     def install_browser():
-        jobs.start("fetch", ["fetch-browser"])
+        with an.timed("browser_install_started", is_installed=browser_installed()):
+            jobs.start("fetch", ["fetch-browser"])
         return {"ok": True}
 
     # ------------------------------------------------------------ automation API (/v1)
@@ -905,12 +1167,12 @@ def make_app() -> FastAPI:
     @app.post("/v1/profiles")
     def v1_create(body: NewProfile):
         c = client()
-        return new_profile(c, team(c), body)
+        return new_profile(c, team(c), body, source="automation")
 
     @app.post("/v1/profiles/bulk")
     def v1_bulk(body: BulkIn):
         c = client()
-        return bulk(c, team(c), body)
+        return bulk(c, team(c), body, api="automation")
 
     @app.get("/v1/profiles/{pid}")
     def v1_get(pid: int):
@@ -918,18 +1180,21 @@ def make_app() -> FastAPI:
 
     @app.patch("/v1/profiles/{pid}")
     def v1_patch(pid: int, body: EditProfile):
-        return patch(client(), pid, body)
+        return patch(client(), pid, body, api="automation")
 
     @app.delete("/v1/profiles/{pid}")
     def v1_delete(pid: int):
-        return client().delete_profile(pid)
+        with an.timed("profile_deleted", profile_id=pid, api="automation"):
+            return client().delete_profile(pid)
 
     @app.post("/v1/profiles/{pid}/start")
     def v1_start(pid: int, body: Optional[dict] = None):
         opts = body or {}
-        ensure_unique_proxy(pid, client(), require_proxy=bool(opts.get("require_proxy")), unique_ip=bool(opts.get("unique_ip")))
-        args = ["run", str(pid)] + (["--headless"] if opts.get("headless") else [])
-        jobs.start(f"run-{pid}", args)
+        with an.timed("profile_run_started", profile_id=pid, where="local", api="automation", is_headless=bool(opts.get("headless")),
+                      has_require_proxy=bool(opts.get("require_proxy")), has_unique_ip=bool(opts.get("unique_ip"))):
+            ensure_unique_proxy(pid, client(), require_proxy=bool(opts.get("require_proxy")), unique_ip=bool(opts.get("unique_ip")))
+            args = ["run", str(pid)] + (["--headless"] if opts.get("headless") else [])
+            jobs.start(f"run-{pid}", args)
         return {"ok": True}
 
     @app.post("/v1/profiles/{pid}/ctl")
@@ -942,7 +1207,8 @@ def make_app() -> FastAPI:
         path = str(body.get("path") or "")
         if not path.startswith("/"):
             raise HTTPException(400, "path must start with /")
-        return control.request(pid, method, path, body.get("body"), home=engine.PROFILES, timeout=float(body.get("timeout") or 130.0))
+        with an.timed("session_ctl_forwarded", profile_id=pid, method=method, ctl_path=path.split("?")[0][:80]):
+            return control.request(pid, method, path, body.get("body"), home=engine.PROFILES, timeout=float(body.get("timeout") or 130.0))
 
     @app.get("/v1/shared/usage")
     def v1_shared_usage():
@@ -952,6 +1218,7 @@ def make_app() -> FastAPI:
     @app.post("/v1/profiles/{pid}/stop")
     def v1_stop(pid: int):
         jobs.stop(f"run-{pid}")
+        stopped(pid, "automation")
         return {"ok": True}
 
     @app.get("/v1/profiles/{pid}/status")
@@ -965,20 +1232,50 @@ def make_app() -> FastAPI:
     def v1_cookies_in(pid: int, body: dict):
         from .engine import import_cookies, parse_cookies
         text = body["cookies"] if isinstance(body["cookies"], str) else json.dumps(body["cookies"])
-        return import_cookies(client(), pid, parse_cookies(text), log=lambda m: None)
+        with an.timed("cookies_imported", profile_id=pid, api="automation", format=_cookie_format(text)) as t:
+            cookies = parse_cookies(text)
+            t.set(cookie_count=len(cookies), reddit_cookie_count=_reddit_count(cookies))
+            return import_cookies(client(), pid, cookies, log=lambda m: None)
 
     @app.get("/v1/profiles/{pid}/cookies")
     def v1_cookies_out(pid: int):
-        return cookies_out(pid)
+        return export_cookies_for(pid, "automation")
 
     @app.post("/v1/profiles/{pid}/cloud")
     def v1_cloud(pid: int, body: Optional[dict] = None):
-        return cloud(pid, body or {})
+        return cloud(pid, {**(body or {}), "_api": "automation"})
 
     if (WEB / "_next").is_dir():
         from fastapi.staticfiles import StaticFiles
         app.mount("/_next", StaticFiles(directory=WEB / "_next"), name="next-assets")
     return app
+
+
+def _browsers() -> Optional[int]:
+    try:
+        from . import allowance
+        return allowance.browsers()
+    except Exception:
+        return None
+
+
+def _local(server: str) -> bool:
+    from urllib.parse import urlsplit
+    from .netguard import is_loopback_host
+    try:
+        return is_loopback_host(urlsplit(server).hostname or "")
+    except Exception:
+        return False
+
+
+def _cookie_format(text: str) -> str:
+    """Which cookie format was pasted: the format's name only, never the cookies."""
+    t = text.lstrip()
+    return "json" if t[:1] in ("[", "{") else ("netscape" if t else "empty")
+
+
+def _reddit_count(cookies: list) -> int:
+    return sum(1 for c in cookies if isinstance(c, dict) and "reddit.com" in str(c.get("domain", "")))
 
 
 def _try_key(c: Client, tid: int) -> bool:
@@ -993,6 +1290,10 @@ def serve(port: int = 4410, native: bool = True, open_browser: bool = True) -> N
     import uvicorn
     url = f"http://127.0.0.1:{port}"
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    an.set_surface("desktop_api")
+    an.track("desktop_app_started", port=port, is_native=native, is_browser_installed=browser_installed(),
+             is_web_ui=(WEB / "index.html").exists())
+    t_start = time.time()
     server = uvicorn.Server(uvicorn.Config(make_app(), host="127.0.0.1", port=port, log_level="warning"))
     if native:
         try:
@@ -1007,11 +1308,12 @@ def serve(port: int = 4410, native: bool = True, open_browser: bool = True) -> N
         return
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
-    import time
     for _ in range(200):
         if server.started:
             break
         time.sleep(0.05)
     webview.create_window("Pigeon", url, width=1200, height=800, min_size=(900, 600))
     webview.start()
+    an.track("desktop_app_closed", duration_ms=int((time.time() - t_start) * 1000), is_native=True)
+    an.flush(2.0)
     server.should_exit = True

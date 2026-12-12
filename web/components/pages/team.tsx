@@ -2,7 +2,8 @@
 import { Copy, KeyRound, Trash2, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
-import { api, apiFile, saveFile } from "@/lib/api";
+import { page, restoreBasePage, track } from "@/lib/analytics";
+import { api, apiFile, ApiError, classifyError, saveFile } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import { Callout, Card, EmptyState, PageHead, Pill } from "../ui/bits";
 import { Button, IconButton } from "../ui/button";
@@ -30,13 +31,17 @@ export function Section({ title, hint, children, action }: { title: string; hint
     </section>
   );
 }
-const copy = (text: string, what: string) => navigator.clipboard.writeText(text).then(() => toast.success(`${what} copied`), () => toast.error("Couldn't copy. Select the text and copy it by hand."));
+const copy = (text: string, what: string, kind: string) => navigator.clipboard.writeText(text).then(
+  () => { toast.success(`${what} copied`); track("copy_clicked", { kind, ok: true }); },
+  () => { toast.error("Couldn't copy. Select the text and copy it by hand."); track("copy_clicked", { kind, ok: false }); },
+);
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
 /** Rotate the team key, after showing exactly what it will do. Shared by the button and by "remove member". */
 function useRotate() {
   const { act } = usePigeon(); const confirm = useConfirm();
   return async (why?: string) => {
+    track("team_key_rotate_clicked", { has_reason: !!why });
     let pv: Preview;
     try { pv = await api<Preview>("GET", "/rotate-key/preview"); } catch (e) { toast.error((e as Error).message); return; }
     if (pv.running.length) { toast.error(`Close these accounts first: ${pv.running.map((r) => `${r.name} (on ${r.device})`).join(", ")}.`); return; }
@@ -46,10 +51,15 @@ function useRotate() {
       body: `${why ? why + " " : ""}This re-encrypts ${plural(pv.profiles, "account")} and every template, gives the new key to ${plural(pv.rekey.length, "member")}, and cancels ${plural(pv.invites_to_revoke, "unused invite")}.${lost}`,
       action: "Rotate key", danger: true,
     }))) return;
-    await act(async () => {
+    let rekeyedCount = 0;
+    let revokedCount = 0;
+    const ok = await act(async () => {
       const r = await api<{ rekeyed: unknown[]; invites_revoked: number; without_key: unknown[] }>("POST", "/rotate-key");
+      rekeyedCount = r.rekeyed.length;
+      revokedCount = r.invites_revoked;
       toast.success(`Key rotated. ${plural(r.rekeyed.length, "member")} got the new key, ${plural(r.invites_revoked, "unused invite")} cancelled.`);
     });
+    track("team_key_rotated", { ok, rekeyed_count: rekeyedCount, invites_revoked_count: revokedCount });
   };
 }
 
@@ -57,13 +67,21 @@ export function Invites() {
   const [role, setRole] = React.useState("member"); const [code, setCode] = React.useState(""); const [busy, setBusy] = React.useState(false);
   const make = async () => {
     setBusy(true);
-    try { setCode((await api<{ code: string }>("POST", "/invite", { role })).code); } catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
+    try {
+      setCode((await api<{ code: string }>("POST", "/invite", { role })).code);
+      track("invite_created", { role, ok: true });
+    } catch (e) {
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      toast.error(msg);
+      track("invite_created", { role, ok: false, error_kind: classifyError(msg, status) });
+    } finally { setBusy(false); }
   };
   return (
     <Card className="mb-4 p-4">
       <div className="flex flex-wrap items-end gap-2">
         <Field label="Invite someone as" className="w-40">
-          <Select aria-label="Role for the invite" value={role} onChange={(e) => setRole(e.target.value)}><option value="member">Member</option><option value="admin">Admin</option></Select>
+          <Select aria-label="Role for the invite" value={role} onChange={(e) => { track("invite_role_changed", { role: e.target.value }); setRole(e.target.value); }}><option value="member">Member</option><option value="admin">Admin</option></Select>
         </Field>
         <Button variant="primary" loading={busy} onClick={make}>Create invite</Button>
         <p className="w-full text-xs text-mute sm:w-auto sm:flex-1">Members see only the accounts shared with them. Admins see every account and can manage the team.</p>
@@ -71,8 +89,8 @@ export function Invites() {
       {code && (
         <div className="mt-3 rounded-md border border-line bg-hover/60 p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all font-mono text-xs">{code}</code>
-            <Button size="sm" onClick={() => copy(code, "Invite code")}><Copy aria-hidden /> Copy code</Button>
+            <code className="min-w-0 flex-1 break-all font-mono text-xs ph-no-capture" data-ph-mask>{code}</code>
+            <Button size="sm" onClick={() => copy(code, "Invite code", "invite_code")}><Copy aria-hidden /> Copy code</Button>
           </div>
           <p className="mt-2 text-xs text-mute">Send it privately. It works once.</p>
         </div>
@@ -95,11 +113,14 @@ export function Members() {
         action: up ? "Make owner" : `Make ${ROLE_WORDS[role].toLowerCase()}`, danger: !up,
       }))) return;
     }
-    act(() => api("POST", `/members/${m.id}/role`, { role }), `${m.email} is now ${ROLE_WORDS[role].toLowerCase()}`);
+    const ok = await act(() => api("POST", `/members/${m.id}/role`, { role }), `${m.email} is now ${ROLE_WORDS[role].toLowerCase()}`);
+    track("member_role_changed", { target_user_id: m.id, from_role: m.role, to_role: role, ok });
   };
   const remove = async (m: Member) => {
     if (!(await confirm({ title: `Remove ${m.email} from ${teamName}?`, body: "They lose access to the team's accounts on the server straight away.", action: "Remove", danger: true }))) return;
-    if (await act(() => api("DELETE", `/members/${m.id}`), `Removed ${m.email}`)) rotate(`${m.email} still has a copy of the current key.`);
+    const ok = await act(() => api("DELETE", `/members/${m.id}`), `Removed ${m.email}`);
+    track("member_removed", { target_user_id: m.id, role: m.role, ok });
+    if (ok) rotate(`${m.email} still has a copy of the current key.`);
   };
   const can = (m: Member) => canAdmin && m.id !== s.me?.id && (owner || m.role !== "owner");
   return (
@@ -122,35 +143,55 @@ export function Security() {
   const { act } = usePigeon(); const rotate = useRotate();
   const [dlg, setDlg] = React.useState<null | "backup" | "restore">(null);
   const [pw, setPw] = React.useState(""); const [file, setFile] = React.useState<File | null>(null); const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => {
+    if (!dlg) return;
+    page(`/dashboard/team/${dlg}`);
+    return () => restoreBasePage();
+  }, [dlg]);
   const close = () => { setDlg(null); setPw(""); setFile(null); };
   const backup = async () => {
     setBusy(true);
-    try { const r = await apiFile("POST", "/backup", { passphrase: pw }); saveFile(r.blob, r.name || "pigeon-team-backup.pigeonbackup"); toast.success("Backup downloaded"); close(); }
-    catch (e) { toast.error((e as Error).message); } finally { setBusy(false); }
+    try {
+      const r = await apiFile("POST", "/backup", { passphrase: pw });
+      saveFile(r.blob, r.name || "pigeon-team-backup.pigeonbackup");
+      toast.success("Backup downloaded");
+      track("file_downloaded", { kind: "team_backup", size_bytes: r.blob.size });
+      track("team_backup_downloaded", { ok: true, size_bytes: r.blob.size });
+      close();
+    }
+    catch (e) {
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      toast.error(msg);
+      track("team_backup_downloaded", { ok: false, error_kind: classifyError(msg, status) });
+    } finally { setBusy(false); }
   };
   const restore = async () => {
     if (!file) return;
     setBusy(true);
     const buf = new Uint8Array(await file.arrayBuffer()); let bin = "";
     for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    let profilesCount: number | undefined;
     const ok = await act(async () => {
       const r = await api<Record<string, number>>("POST", "/restore", { data: btoa(bin), passphrase: pw });
+      if (r && typeof r.profiles === "number") profilesCount = r.profiles;
       toast.success(`Restored${r && typeof r.profiles === "number" ? ` ${plural(r.profiles, "account")}` : ""}`);
     });
+    track("team_backup_restored", { ok, profiles_count: profilesCount, file_size_bytes: file.size });
     setBusy(false); if (ok) close();
   };
   return (
     <>
       <div className="flex flex-wrap gap-2">
         <Button onClick={() => rotate()}><KeyRound aria-hidden /> Rotate team key</Button>
-        <Button onClick={() => setDlg("backup")}>Back up team</Button>
-        <Button onClick={() => setDlg("restore")}>Restore backup</Button>
+        <Button onClick={() => { track("team_backup_dialog_opened"); setDlg("backup"); }}>Back up team</Button>
+        <Button onClick={() => { track("team_restore_dialog_opened"); setDlg("restore"); }}>Restore backup</Button>
       </div>
       <p className="mt-2 text-sm text-mute">Rotating makes a new key, re-encrypts everything and locks out anyone removed. A backup is one passphrase-protected file with every account.</p>
       <Modal open={dlg === "backup"} onOpenChange={(o) => !o && close()} title="Back up the team" description="One file with every account and template, encrypted with this passphrase. You need it to restore.">
         <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); backup(); }}>
           <Field label="Passphrase" hint={pw && pw.length < 8 ? "Use at least 8 characters." : "Keep it somewhere safe. Without it the file can't be opened."}>
-            <Input id="bk_pw" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && pw.length < 8} />
+            <Input id="bk_pw" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && pw.length < 8} className="ph-no-capture" data-ph-mask />
           </Field>
           <div className="flex justify-end gap-2"><Button type="button" onClick={close}>Cancel</Button><Button type="submit" variant="primary" loading={busy} disabled={pw.length < 8}>Download backup</Button></div>
         </form>
@@ -159,7 +200,7 @@ export function Security() {
         <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); restore(); }}>
           <Field label="Backup file"><input id="rb_file" type="file" accept=".pigeonbackup,.loftbackup" onChange={(e) => setFile(e.target.files?.[0] ?? null)}
             className="block w-full text-sm text-mute file:mr-3 file:rounded-md file:border file:border-line2 file:bg-card file:px-3 file:py-1.5 file:text-ink" /></Field>
-          <Field label="Passphrase"><Input id="rb_pw" type="password" value={pw} onChange={(e) => setPw(e.target.value)} /></Field>
+          <Field label="Passphrase"><Input id="rb_pw" type="password" value={pw} onChange={(e) => setPw(e.target.value)} className="ph-no-capture" data-ph-mask /></Field>
           <div className="flex justify-end gap-2"><Button type="button" onClick={close}>Cancel</Button><Button type="submit" variant="primary" loading={busy} disabled={!file || !pw}>Restore</Button></div>
         </form>
       </Modal>
@@ -170,10 +211,16 @@ export function Security() {
 export function Runners() {
   const { s, act, canAdmin } = usePigeon(); const confirm = useConfirm();
   const [f, setF] = React.useState({ name: "", url: "", key: "" });
-  const add = async () => { if (await act(() => api("POST", "/runners", { name: f.name.trim(), url: f.url.trim(), key: f.key.trim() }), `Added ${f.name.trim()}`)) setF({ name: "", url: "", key: "" }); };
+  const add = async () => {
+    const ok = await act(() => api("POST", "/runners", { name: f.name.trim(), url: f.url.trim(), key: f.key.trim() }), `Added ${f.name.trim()}`);
+    track("runner_added", { ok });
+    if (ok) setF({ name: "", url: "", key: "" });
+  };
   const del = async (r: { id: number; name: string }) => {
-    if (await confirm({ title: `Remove the runner ${r.name}?`, body: "Accounts running on it now keep running until they are stopped.", action: "Remove runner", danger: true }))
-      act(() => api("DELETE", `/runners/${r.id}`), `Removed ${r.name}`);
+    if (await confirm({ title: `Remove the runner ${r.name}?`, body: "Accounts running on it now keep running until they are stopped.", action: "Remove runner", danger: true })) {
+      const ok = await act(() => api("DELETE", `/runners/${r.id}`), `Removed ${r.name}`);
+      track("runner_removed", { ok });
+    }
   };
   return (
     <Section title="Cloud runners" hint="Servers that run accounts for you, viewable from any browser or phone.">
@@ -186,7 +233,7 @@ export function Runners() {
         <form className="mt-3 grid gap-2 sm:grid-cols-[160px_1fr_1fr_auto]" onSubmit={(e) => { e.preventDefault(); add(); }}>
           <Input id="r_name" aria-label="Runner name" placeholder="Name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
           <Input id="r_url" aria-label="Runner address" placeholder="https://runner:4420" value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} />
-          <Input id="r_key" aria-label="Runner key" type="password" placeholder="Runner key" value={f.key} onChange={(e) => setF({ ...f, key: e.target.value })} />
+          <Input id="r_key" aria-label="Runner key" type="password" placeholder="Runner key" value={f.key} onChange={(e) => setF({ ...f, key: e.target.value })} className="ph-no-capture" data-ph-mask />
           <Button type="submit" disabled={!f.name.trim() || !f.url.trim() || !f.key.trim()}>Add runner</Button>
         </form>
       )}
@@ -203,9 +250,9 @@ export function Automation() {
         {err ? <p className="text-bad">{err}</p> : !k ? <p className="text-mute">Loading…</p> : (
           <>
             <div>Address: <code className="font-mono text-xs">{k.base}</code></div>
-            <div className="flex flex-wrap items-center gap-2">Key: <code className="font-mono text-xs">{show ? k.key : "•".repeat(16)}</code>
-              <Button size="sm" variant="ghost" onClick={() => setShow(!show)}>{show ? "Hide key" : "Show key"}</Button>
-              <Button size="sm" variant="ghost" onClick={() => copy(k.key, "API key")}><Copy aria-hidden /> Copy key</Button></div>
+            <div className="flex flex-wrap items-center gap-2">Key: <code className="font-mono text-xs ph-no-capture" data-ph-mask>{show ? k.key : "•".repeat(16)}</code>
+              <Button size="sm" variant="ghost" onClick={() => { track("automation_key_visibility_toggled", { shown: !show }); setShow(!show); }}>{show ? "Hide key" : "Show key"}</Button>
+              <Button size="sm" variant="ghost" onClick={() => copy(k.key, "API key", "automation_api_key")}><Copy aria-hidden /> Copy key</Button></div>
             <p className="text-xs text-mute">Send it in an X-API-Key header, for example to {k.base}/profiles.</p>
           </>
         )}
@@ -219,10 +266,10 @@ export function OtherTeams() {
   return (
     <Section title="Teams" hint="Join another team with an invite code, or start a new one. Switch between teams from the menu at the top of the sidebar.">
       <Card className="grid gap-4 p-4 sm:grid-cols-2">
-        <form onSubmit={(e) => { e.preventDefault(); act(() => api("POST", "/join", { code: code.trim() }), "Joined").then((ok) => ok && setCode("")); }}>
-          <Field label="Join with an invite code"><div className="flex gap-2"><Input value={code} onChange={(e) => setCode(e.target.value)} /><Button type="submit" disabled={!code.trim()}>Join</Button></div></Field>
+        <form onSubmit={async (e) => { e.preventDefault(); const len = code.trim().length; const ok = await act(() => api("POST", "/join", { code: code.trim() }), "Joined"); track("team_join_submitted", { source: "other_teams", ok, invite_len: len }); if (ok) setCode(""); }}>
+          <Field label="Join with an invite code"><div className="flex gap-2"><Input value={code} onChange={(e) => setCode(e.target.value)} className="ph-no-capture" data-ph-mask /><Button type="submit" disabled={!code.trim()}>Join</Button></div></Field>
         </form>
-        <form onSubmit={(e) => { e.preventDefault(); act(() => api("POST", "/teams", { name: name.trim() }), `Created ${name.trim()}`).then((ok) => ok && setName("")); }}>
+        <form onSubmit={async (e) => { e.preventDefault(); const len = name.trim().length; const ok = await act(() => api("POST", "/teams", { name: name.trim() }), `Created ${name.trim()}`); track("team_create_submitted", { source: "other_teams", ok, team_name_len: len }); if (ok) setName(""); }}>
           <Field label="Create another team"><div className="flex gap-2"><Input value={name} onChange={(e) => setName(e.target.value)} /><Button type="submit" disabled={!name.trim()}>Create</Button></div></Field>
         </form>
       </Card>

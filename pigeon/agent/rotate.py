@@ -17,6 +17,7 @@ from typing import Callable
 
 from ..client import Client, PigeonError
 from ..engine import PROFILES, LocalProfile, expand_proxy_placeholders
+from .. import analytics as an
 from . import governor
 from .state import DEFAULT_SETTINGS, STATE_NAME
 
@@ -94,7 +95,35 @@ def proxy_warnings(profiles: list[dict]) -> list[str]:
 
 
 # ------------------------------------------------------------------ the rotation
-def rotate(pids: list[int], *, mode: str, peek: Callable[[int], dict | None], launch: Callable[[int], dict],
+def rotate(pids: list[int], *, mode: str, **kw) -> list[dict]:
+    """Visit each account in turn (see `_rotate`). Analytics: `rotation_started`, then `rotation_finished` with how each visit went
+    and the summed outcome counts; one `rotation_account_visited` per visit (status only, never the reason text)."""
+    t0 = time.time()
+    props = dict(mode=mode, profile_count=len(pids), rounds=kw.get("rounds", 1), is_shuffled=bool(kw.get("shuffle")),
+                 is_dry_run=bool(kw.get("dry_run")), has_time_budget=kw.get("max_total") is not None)
+    an.track("rotation_started", surface="agent", **props)
+    results: list[dict] = []
+    err: BaseException | None = None
+    try:
+        results = _rotate(pids, mode=mode, **kw)
+        return results
+    except BaseException as e:
+        err = e
+        raise
+    finally:
+        by: dict[str, int] = {}
+        tot: dict[str, int] = {}
+        for r in results:
+            by[r["status"]] = by.get(r["status"], 0) + 1
+            for k, v in (r.get("delta") or {}).items():
+                if isinstance(v, (int, float)):
+                    tot[k] = tot.get(k, 0) + v
+        an.track("rotation_finished", surface="agent", **props, ok=err is None, duration_ms=int((time.time() - t0) * 1000), visit_count=len(results),
+                 error_kind=an.error_kind(err) if err is not None else None,
+                 **{f"{s.replace('-', '_')}_count": n for s, n in by.items()}, **{f"total_{k}_count": v for k, v in tot.items()})
+
+
+def _rotate(pids: list[int], *, mode: str, peek: Callable[[int], dict | None], launch: Callable[[int], dict],
            is_open: Callable[[int], bool] = lambda pid: False, names: dict[int, str] | None = None,
            gap: tuple[float, float] = (30, 120), rounds: int = 1, round_gap: float = 1800, max_total: float | None = None,
            shuffle: bool = False, stop_on_error: bool = False, dry_run: bool = False,
@@ -109,6 +138,8 @@ def rotate(pids: list[int], *, mode: str, peek: Callable[[int], dict | None], la
 
     def add(pid, rnd, status, detail="", delta=None):
         results.append(dict(pid=pid, name=names.get(pid, ""), round=rnd, status=status, detail=detail, delta=delta or {}))
+        an.track("rotation_account_visited", surface="agent", profile_id=pid, round=rnd, status=status, mode=mode,
+                 **{f"{k}_count": v for k, v in (delta or {}).items() if isinstance(v, (int, float))})
         log(f"  {label(pid):32} {status:10} {detail}")
 
     try:

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import analytics as an
 from .compat import default_dir, env
 from .client import Client, PigeonError, load_config, save_config
 from .reddit_only import NotReddit
@@ -282,6 +283,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     if args.cmd is None:  # double-clicked desktop build
         args = ap.parse_args(["app"])
+    _CLI.update(command=args.cmd, subcommand=getattr(args, "action", None) or getattr(args, "pcmd", None))
     cfg = load_config()
 
     if args.cmd == "server":
@@ -351,10 +353,13 @@ def main(argv=None) -> None:
         server = (args.server or cfg.get("server") or "http://127.0.0.1:4400").rstrip("/")
         c = Client(server=server, token="", persist=True, ca=args.ca)
         pw = getpass.getpass("password: ")
-        if args.cmd == "register":
-            out = c.register(args.email, pw, args.name, args.invite)
-        else:
-            out = c.login(args.email, pw)
+        with an.timed("user_registered" if args.cmd == "register" else "user_logged_in", has_ca=bool(args.ca),
+                      has_invite=bool(getattr(args, "invite", None))):
+            if args.cmd == "register":
+                out = c.register(args.email, pw, args.name, args.invite)
+            else:
+                out = c.login(args.email, pw)
+        _identify(c)
         cfg = load_config()
         cfg["team"] = out.get("team_id")
         save_config(cfg)
@@ -588,7 +593,54 @@ def main(argv=None) -> None:
               f"don't share it.")
 
 
+_CLI: dict = {}  # what `main` parsed, for the cli_command event
+
+
+def _identify(c: Client) -> None:
+    """Analytics: tie this install to the signed-in person and their current team (only when analytics is on: it asks the server)."""
+    if not an.enabled():
+        return
+    try:
+        me = c.me()
+        teams = me.get("teams") or []
+        tid = load_config().get("team")
+        t = next((x for x in teams if x["id"] == tid), teams[0] if teams else None) or {}
+        an.identify(me.get("id"), c.server, {"email": me.get("email"), "name": me.get("name"), "role": t.get("role"),
+                                             "team_id": t.get("id"), "team_name": t.get("name"), "team_count": len(teams)})
+        if t:
+            an.group(t["id"], c.server, {"name": t.get("name")})
+    except Exception:
+        pass
+
+
+def _flag_names(argv: list[str]) -> list[str]:
+    """The names of the flags used (`--headless`), never their values."""
+    import re
+    return sorted({a.split("=", 1)[0] for a in argv if re.match(r"^--?[A-Za-z][\w-]*(=.*)?$", a)})
+
+
 def entry() -> None:
+    an.set_surface("cli")
+    t0, code = time.perf_counter(), 0
+    try:
+        _entry()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        raise
+    except KeyboardInterrupt:
+        code = 130
+        raise
+    except BaseException as e:
+        code = 1
+        an.capture_exception(e, surface="cli", command=_CLI.get("command"))
+        raise
+    finally:
+        an.track("cli_command", surface="cli", command=_CLI.get("command"), subcommand=_CLI.get("subcommand"),
+                 flags=_flag_names(sys.argv[1:]), ok=code == 0, exit_code=code, duration_ms=int((time.perf_counter() - t0) * 1000))
+        an.flush(2.0)
+
+
+def _entry() -> None:
     try:
         main()
     except PigeonError as e:

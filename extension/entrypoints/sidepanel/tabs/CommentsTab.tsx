@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { generatePostIdeas } from '../../../lib/brain';
+import { classifyError, track } from '../../../lib/telemetry';
 import { useStore } from '../../../lib/useStore';
 import { EmptyState, Notice, send, useConfirm } from '../ui';
 
@@ -17,16 +18,28 @@ export default function CommentsTab({ compact }: { compact?: boolean } = {}) {
       title: `Posting in r/${o.subreddit}`,
       body: <><div className="mut small mb-4">Reply to "{o.title}":</div><div className="preview">{o.draft}</div></>,
       confirm: 'Post comment',
+      telemetryName: 'post_comment',
     });
+    track('comment_post_clicked', { confirmed: yes, draft_len: o.draft.length, subreddit: o.subreddit });
     if (!yes) return;
+    const started = Date.now();
     setBusy(id);
     setMsg(null);
     const r = await send({ type: 'comment:post', id });
     if (!r.ok) setMsg({ id, text: r.error ?? 'Posting failed' });
+    track('comment_post_finished', {
+      ok: r.ok,
+      subreddit: o.subreddit,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Posting failed')),
+    });
     setBusy('');
   };
 
   const pending = opps.filter((o) => o.status === 'pending' || o.status === 'failed');
+  useEffect(() => {
+    if (!compact && pending.length === 0) track('comments_empty_state_viewed');
+  }, [compact, pending.length]);
   if (compact && !pending.length) return null;
 
   return (
@@ -39,10 +52,10 @@ export default function CommentsTab({ compact }: { compact?: boolean } = {}) {
           <div className="t">{o.title}</div>
           <div className="why small">r/{o.subreddit} · u/{o.author} · {o.why}</div>
           {o.read && <div className="mut small mb-4">What it read: {o.read}</div>}
-          <textarea aria-label={`Comment draft for "${o.title}"`} value={o.draft} onChange={(e) => setOpps(opps.map((x) => (x.id === o.id ? { ...x, draft: e.target.value } : x)))} />
+          <textarea aria-label={`Comment draft for "${o.title}"`} value={o.draft} onChange={(e) => setOpps(opps.map((x) => (x.id === o.id ? { ...x, draft: e.target.value } : x)))} onBlur={() => track('comment_draft_edited', { draft_len: o.draft.length, subreddit: o.subreddit })} />
           <div className="row">
             <button className="btn sm approve" disabled={!!busy} onClick={() => post(o.id)}>{busy === o.id ? 'Posting…' : 'Approve & post'}</button>
-            <button className="btn sm" onClick={() => setOpps(opps.map((x) => (x.id === o.id ? { ...x, status: 'skipped' } : x)))}>Skip</button>
+            <button className="btn sm" onClick={() => { track('comment_draft_skipped', { subreddit: o.subreddit }); setOpps(opps.map((x) => (x.id === o.id ? { ...x, status: 'skipped' } : x))); }}>Skip</button>
             <a className="small" href={o.postUrl} target="_blank" rel="noreferrer">Open thread</a>
           </div>
           {o.status === 'failed' && msg?.id !== o.id && <Notice kind="error">The last attempt to post this failed.</Notice>}
@@ -64,12 +77,16 @@ export function PostIdeas() {
 
   const gen = async () => {
     if (!product) return;
+    const started = Date.now();
     setBusy(true);
     setErr('');
     try {
-      setIdeas(await generatePostIdeas(product, subs.filter((s) => s.enabled).slice(0, 8)));
+      const out = await generatePostIdeas(product, subs.filter((s) => s.enabled).slice(0, 8));
+      setIdeas(out);
+      track('post_ideas_generated', { ok: true, ideas_count: out.length, duration_ms: Date.now() - started });
     } catch (e) {
       setErr((e as Error).message);
+      track('post_ideas_generated', { ok: false, duration_ms: Date.now() - started, ...classifyError(e) });
     }
     setBusy(false);
   };
@@ -87,8 +104,8 @@ export function PostIdeas() {
           <div className="why small">r/{i.subreddit} · {i.angle}</div>
           <div className="preview">{i.body}</div>
           <div className="row mt-8">
-            <button className="btn sm" onClick={() => navigator.clipboard.writeText(`${i.title}\n\n${i.body}`).then(() => setCopied(i.id))}>{copied === i.id ? 'Copied' : 'Copy'}</button>
-            <a className="btn sm" href={`https://www.reddit.com/r/${i.subreddit}/submit`} target="_blank" rel="noreferrer">Open submit page</a>
+            <button className="btn sm" onClick={() => navigator.clipboard.writeText(`${i.title}\n\n${i.body}`).then(() => { setCopied(i.id); track('post_idea_copied', { subreddit: i.subreddit, title_len: i.title.length, body_len: i.body.length }); })}>{copied === i.id ? 'Copied' : 'Copy'}</button>
+            <a className="btn sm" href={`https://www.reddit.com/r/${i.subreddit}/submit`} target="_blank" rel="noreferrer" onClick={() => track('post_idea_submit_opened', { subreddit: i.subreddit })}>Open submit page</a>
           </div>
         </div>
       ))}

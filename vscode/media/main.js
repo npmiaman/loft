@@ -1,5 +1,8 @@
 (function () {
   const vscode = acquireVsCodeApi();
+  const track = (event, properties) => {
+    try { vscode.postMessage({ type: 'telemetry', event, properties: properties || {} }); } catch {}
+  };
   const $ = (h) => { const t = document.createElement('template'); t.innerHTML = h.trim(); return t.content.firstChild; };
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -41,7 +44,7 @@
 
   // --- tool presentation -------------------------------------------------------------------------------------------
   // every tool's icon, title and LIVE rule come from tools.js (also what the node tests and the server-drift test read)
-  const { present, arg: catalogArg, isLive } = window.PigeonTools;
+  const { present, arg: catalogArg, isLive, short } = window.PigeonTools;
   const pretty = n => n.replace(/^mcp__pigeon__/, '').replace(/_/g, ' ');
   function fmtInput(i) { try { return JSON.stringify(i, null, 2); } catch { return String(i); } }
   // Claude Code style: a short argument next to the tool name, and the real input (not JSON) in the IN block.
@@ -76,6 +79,7 @@
   }
   let openOpts = null; // the latest unanswered options card
   function renderOptions(o) {
+    track('ui_options_shown', { option_count: o.items.length });
     const el = $(`<div class="opts tline">${o.q ? `<div class="oq">${esc(o.q)}</div>` : ''}
       ${o.items.map((it, i) => `<button class="oi" data-label="${esc(it.label)}"><span class="on">${i + 1}</span><span class="ot"><b>${esc(it.label)}</b>${it.detail ? `<small>${esc(it.detail)}</small>` : ''}</span></button>`).join('')}
       <div class="oi other" role="button" tabindex="0"><span class="on">${o.items.length + 1}</span><span class="ot"><b>Something else…</b><small>Type your own answer</small>
@@ -83,12 +87,16 @@
     el._q = o.q;
     const other = el.querySelector('.other'), oin = other.querySelector('.oin');
     const closeOther = () => { other.classList.remove('editing'); oin.hidden = true; oin.value = ''; };
-    other._open = () => { other.classList.add('editing'); oin.hidden = false; oin.focus(); };
+    other._open = () => { other.classList.add('editing'); oin.hidden = false; oin.focus(); track('ui_options_other_opened'); };
     el.addEventListener('click', e => {
       if (el.classList.contains('done') || running || e.target === oin) return;
       const b = e.target.closest('.oi'); if (!b) return;
       if (b === other) { other._open(); return; }
-      vscode.postMessage({ type: 'send', text: b.dataset.label, attachments: [], web: false });
+      const idx = [...el.querySelectorAll('.oi')].indexOf(b);
+      const via = b._via || 'click';
+      delete b._via;
+      track('ui_option_selected', { option_index: idx, is_other: false, via });
+      vscode.postMessage({ type: 'send', text: b.dataset.label, attachments: [], web: false, source: 'option_button' });
     });
     oin.addEventListener('keydown', e => {
       e.stopPropagation(); // keep digits and Enter out of the global shortcuts
@@ -96,7 +104,8 @@
       else if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const t = oin.value.trim(); if (!t || running) return;
-        vscode.postMessage({ type: 'send', text: t, attachments: [], web: false });
+        track('ui_option_selected', { option_index: o.items.length, is_other: true, via: 'enter' });
+        vscode.postMessage({ type: 'send', text: t, attachments: [], web: false, source: 'option_other' });
       }
     });
     return el;
@@ -143,13 +152,31 @@
   let stick = true, lastTop = 0;
   const scroll = () => { log.scrollTop = log.scrollHeight; lastTop = log.scrollTop; };
   const nearBottom = () => stick;
-  log.addEventListener('wheel', e => { if (e.deltaY < 0) stick = false; }, { passive: true });
+  function setStick(next, trigger) {
+    if (next === stick) return;
+    stick = next;
+    track(next ? 'ui_scroll_to_bottom' : 'ui_scroll_detached', { trigger: trigger || 'scroll' });
+  }
+  log.addEventListener('wheel', e => { if (e.deltaY < 0) setStick(false, 'wheel'); }, { passive: true });
   log.addEventListener('scroll', () => {
     const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
-    if (log.scrollTop < lastTop - 1) stick = false;
-    if (gap < 6) stick = true;
+    if (log.scrollTop < lastTop - 1) setStick(false, 'scroll');
+    if (gap < 6) setStick(true, 'scroll');
     lastTop = log.scrollTop;
   });
+  log.addEventListener('toggle', e => {
+    const el = e.target;
+    if (!el || el.tagName !== 'DETAILS') return;
+    if (el._knownOpen === el.open) return;
+    el._knownOpen = el.open;
+    if (el.classList.contains('card')) {
+      track('ui_card_toggled', { card_kind: 'tool', is_open: el.open, tool_name: short(el._tool || ''), badge: el._badge || 'none' });
+    } else if (el.classList.contains('acts')) {
+      track('ui_card_toggled', { card_kind: 'activity_group', is_open: el.open });
+    } else if (el.classList.contains('thought')) {
+      track('ui_card_toggled', { card_kind: 'thought', is_open: el.open });
+    }
+  }, true);
   // Each user message starts a turn; everything until the next message goes inside it, so the message can stay
   // pinned to the top while you read its reply (like Claude Code) and hand over to the next one.
   let turn = null, grp = null;
@@ -159,6 +186,7 @@
   function inGroup(el) {
     if (!grp) {
       grp = add($('<details class="acts tline" open><summary><span class="as"></span><span class="chev">›</span></summary><div class="al"></div></details>'));
+      grp._knownOpen = true;
     }
     grp.querySelector('.al').appendChild(el);
     updGroup(grp);
@@ -189,7 +217,7 @@
     g.querySelector('.as').innerHTML = esc(t) + (failed ? ` <span class="afail">· ${failed} failed</span>` : '');
     g.classList.toggle('failed', !!failed);
   }
-  function closeGroup() { if (grp) { grp.open = false; grp = null; } }
+  function closeGroup() { if (grp) { grp.open = false; grp._knownOpen = false; grp = null; } }
   function add(el) {
     const nb = nearBottom(), parent = turn || log;
     if (working && el !== working && working.parentNode === parent) parent.insertBefore(el, working); else parent.appendChild(el);
@@ -199,7 +227,11 @@
   function showEmpty() {
     const sug = ['What\'s hot in r/webdev right now?', 'Check the status of my browser profile', 'Read this thread and draft a reply: <url>'];
     const e = add($(`<div class="empty"><div class="big"><span class="pg bob">${pigeonImg(150)}</span></div><h1 class="hero">Pigeon</h1><div class="sug">${sug.map(s => `<button>${esc(s)}</button>`).join('')}</div></div>`));
-    e.querySelectorAll('button').forEach((b, i) => b.onclick = () => { input.value = sug[i]; input.focus(); });
+    track('ui_empty_state_shown');
+    e.querySelectorAll('button').forEach((b, i) => b.onclick = () => {
+      track('ui_suggestion_clicked', { suggestion_index: i });
+      input.value = sug[i]; input.focus();
+    });
   }
   // Claude Code-style spinner: cycling glyph, rotating verb, elapsed time for the whole turn.
   const GLYPHS = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
@@ -235,6 +267,7 @@
   function startRename() {
     const el = document.getElementById('ctitle');
     if (el.querySelector('input')) return;
+    track('ui_chat_title_rename_started');
     const old = el.classList.contains('untitled') ? '' : el.textContent;
     const inp = document.createElement('input');
     inp.className = 'ctin'; inp.value = old; inp.placeholder = 'Name this chat';
@@ -243,8 +276,10 @@
     const finish = save => {
       if (done) return; done = true;
       const t = inp.value.replace(/\s+/g, ' ').trim();
+      const saved = Boolean(save && t && t !== old);
+      track('ui_chat_title_renamed', { saved, title_len: (save && t) ? t.length : 0 });
       setTitle(save && t ? t : old);
-      if (save && t && t !== old) vscode.postMessage({ type: 'rename', title: t });
+      if (saved) vscode.postMessage({ type: 'rename', title: t });
     };
     inp.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') { e.preventDefault(); finish(false); } });
     inp.addEventListener('blur', () => finish(true));
@@ -257,7 +292,9 @@
     reset() { setWorking(false); turn = null; grp = null; openOpts = null; log.innerHTML = ''; cards = {}; cur = null; showEmpty(); },
     state(m) {
       running = m.running; go.textContent = running ? '■' : '↑'; go.classList.toggle('stop', running); go.title = running ? 'Stop' : 'Send'; if (running) mascot('working');
+      const wasStaleHidden = stale.hidden;
       stale.hidden = m.v === UI_VERSION;
+      if (wasStaleHidden && !stale.hidden) track('ui_stale_banner_shown', { host_version: m.v, ui_version: UI_VERSION });
       ui = { mode: MODE_INFO[m.mode] ? m.mode : (m.allowSend ? 'sends' : 'drafts'), model: m.model || '' }; renderMode();
       if (!running) setWorking(false);
     },
@@ -270,7 +307,11 @@
       liveModel = m.model || liveModel; renderMode();
       const c = document.getElementById('conn'); // only shown when something is wrong
       c.hidden = m.pigeon === 'connected';
-      if (!c.hidden) { c.textContent = 'pigeon: ' + m.pigeon; c.title = 'The Pigeon MCP server did not start. Is the Loft app running (`pigeon app --no-window`) and the pigeon.command setting right?'; }
+      if (!c.hidden) {
+        c.textContent = 'pigeon: ' + m.pigeon;
+        c.title = 'The Pigeon MCP server did not start. Is the Loft app running (`pigeon app --no-window`) and the pigeon.command setting right?';
+        track('ui_connection_error_chip_shown', { status: m.pigeon || 'unknown' });
+      }
     },
     fleet(m) { // the Loft app, seen from the extension host: up/down, browsers running, any running profile with no proxy
       const c = document.getElementById('fleet');
@@ -293,6 +334,7 @@
     thinkStart() {
       endBot(); thinkingNow = true; verb = 'Thinking'; paintSpinner();
       curThink = inGroup($('<details class="thought tline" open><summary><span class="tg">✻</span><span class="tl">Thinking…</span></summary><div class="tb"></div></details>'));
+      curThink._knownOpen = true;
       curThink._raw = '';
     },
     thinkDelta(m) {
@@ -307,7 +349,7 @@
       if (!txt) el.classList.add('empty-thought');
       el._label = `Thought for ${fmtDur(m.ms || 0)}`;
       el.querySelector('.tl').textContent = el._label;
-      el._ms = m.ms || 0; el.open = false; lastThought = el; curThink = null; thinkingNow = false; paintSpinner();
+      el._ms = m.ms || 0; el.open = false; el._knownOpen = false; lastThought = el; curThink = null; thinkingNow = false; paintSpinner();
       updGroup(el.closest('.acts'));
     },
     thinkTokens(m) { if (lastThought) lastThought.querySelector('.tl').textContent = `${lastThought._label} · ${fmtTok(m.n)} tokens`; },
@@ -318,8 +360,9 @@
       const p = present(m.name, m.input);
       mascot(p.live ? 'delivering' : p.kind === 'read' ? 'reading' : 'working');
       const arg = toolArg(m.name, m.input), inp = toolIn(m.name, m.input);
+      const badge = p.live ? 'live' : p.dry ? 'dry_run' : p.kind === 'fleet' ? 'fleet' : p.kind === 'proxy' ? 'network' : 'none';
       const c = inGroup($(`<details class="card tline run${p.live ? ' sendy' : ''}"><summary><span class="ico">${p.ico}</span><span class="ttl">${esc(p.title)}</span>${arg ? `<span class="targ">${esc(arg)}</span>` : ''}${p.live ? '<span class="badge live">LIVE</span>' : p.dry ? '<span class="badge">dry run</span>' : p.kind === 'fleet' ? '<span class="badge">fleet</span>' : p.kind === 'proxy' ? '<span class="badge">network</span>' : ''}<span class="st"></span></summary><div class="body">${inp ? `<div class="io"><span class="iol">IN</span><pre>${esc(inp)}</pre></div>` : ''}</div></details>`));
-      c._tool = m.name; cards[m.id] = c; updGroup(c.closest('.acts'));
+      c._tool = m.name; c._badge = badge; c._knownOpen = false; cards[m.id] = c; updGroup(c.closest('.acts'));
     },
     toolResult(m) {
       if (hidden[m.id]) return;
@@ -344,29 +387,37 @@
   window.addEventListener('message', e => handlers[e.data.type]?.(e.data));
 
   // --- input -------------------------------------------------------------------------------------------------------
+  let pendingSlash = null;
   function submit() {
-    if (running) return vscode.postMessage({ type: 'stop' });
+    if (running) {
+      track('ui_button_clicked', { button: 'stop' });
+      return vscode.postMessage({ type: 'stop', source: 'button' });
+    }
     const { text: t, web } = takeWeb(input.value); if (!t && !attachments.length) return;
-    if (t.startsWith('/') && runSlash(t)) return;
-    input.value = ''; input.style.height = 'auto'; closeAt();
-    vscode.postMessage({ type: 'send', text: t, attachments, web });
+    if (t.startsWith('/') && runSlash(t, 'submit')) return;
+    input.value = ''; input.style.height = 'auto'; closeAt('sent');
+    const slashCommand = pendingSlash;
+    pendingSlash = null;
+    vscode.postMessage({ type: 'send', text: t, attachments, web, source: 'composer', slashCommand });
     attachments = []; renderAtts();
   }
   go.onclick = submit;
   document.addEventListener('keydown', e => {
     if (!openOpts || running || input.value || e.metaKey || e.ctrlKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
     const b = openOpts.querySelectorAll('.oi')[+e.key - 1]; if (!b) return;
-    e.preventDefault(); b.classList.contains('other') ? b._open() : b.click();
+    e.preventDefault();
+    if (b.classList.contains('other')) b._open();
+    else { b._via = 'number_key'; b.click(); }
   });
-  document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!atMenu.hidden) return closeAt(); if (!menu.hidden) return closeMenu(); if (!histPanel.hidden) return closeHist(); if (running) vscode.postMessage({ type: 'stop' }); });
+  document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; if (!atMenu.hidden) return closeAt('escape'); if (!menu.hidden) return closeMenu(); if (!histPanel.hidden) return closeHist(); if (running) vscode.postMessage({ type: 'stop', source: 'escape' }); });
   input.addEventListener('keydown', e => { if (atKey(e)) return; if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
   const grow = () => { input.style.height = 'auto'; input.style.height = input.scrollHeight + 'px'; };
-  input.addEventListener('input', grow);
+  input.addEventListener('input', () => { grow(); if (!input.value.trim()) pendingSlash = null; });
   document.getElementById('ctitle').onclick = startRename;
-  document.getElementById('new').onclick = () => vscode.postMessage({ type: 'newTab' });
+  document.getElementById('new').onclick = () => { track('ui_button_clicked', { button: 'new_tab' }); vscode.postMessage({ type: 'newTab' }); };
 
   // --- chat history dropdown ---------------------------------------------------------------------------------------
-  let chatId = null, histItems = [];
+  let chatId = null, histItems = [], histSearchTimer = null;
   const histPanel = document.getElementById('histPanel'), histQ = document.getElementById('histQ'), histList = document.getElementById('histList');
   const ago = t => { const s = (Date.now() - t) / 1000; return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`; };
   function renderHist() {
@@ -377,22 +428,40 @@
         <span class="ht">${esc(i.title)}</span><span class="ha">${ago(i.updated)}</span>
         <button class="hx" data-del="${i.id}" title="Delete chat">×</button></div>`).join('')
       : `<div class="hempty">${histItems.length ? 'No matches' : 'No chats yet'}</div>`;
+    return items.length;
   }
-  function openHist() { histPanel.hidden = false; histQ.value = ''; renderHist(); histQ.focus(); }
-  function closeHist() { histPanel.hidden = true; }
-  document.getElementById('hist').onclick = e => { e.stopPropagation(); histPanel.hidden ? openHist() : closeHist(); };
-  histQ.oninput = renderHist;
+  function openHist() {
+    const wasHidden = histPanel.hidden;
+    histPanel.hidden = false; histQ.value = ''; renderHist(); histQ.focus();
+    if (wasHidden) track('ui_history_opened', { item_count: histItems.length });
+  }
+  function closeHist() {
+    if (!histPanel.hidden) track('ui_history_closed');
+    histPanel.hidden = true;
+  }
+  document.getElementById('hist').onclick = e => {
+    e.stopPropagation();
+    track('ui_button_clicked', { button: 'history' });
+    histPanel.hidden ? openHist() : closeHist();
+  };
+  histQ.oninput = () => {
+    const count = renderHist();
+    clearTimeout(histSearchTimer);
+    histSearchTimer = setTimeout(() => {
+      track('ui_history_searched', { query_len: histQ.value.trim().length, result_count: count });
+    }, 300);
+  };
   histList.onclick = e => {
     const del = e.target.closest('[data-del]');
-    if (del) { e.stopPropagation(); vscode.postMessage({ type: 'delete', id: del.dataset.del }); return; }
+    if (del) { e.stopPropagation(); track('ui_history_item_deleted'); vscode.postMessage({ type: 'delete', id: del.dataset.del }); return; }
     const row = e.target.closest('.hi');
-    if (row) { vscode.postMessage({ type: 'open', id: row.dataset.id }); closeHist(); }
+    if (row) { track('ui_history_item_selected', { via: 'click' }); vscode.postMessage({ type: 'open', id: row.dataset.id }); closeHist(); }
   };
   histPanel.onclick = e => e.stopPropagation();
   document.addEventListener('click', closeHist);
   histQ.addEventListener('keydown', e => {
     if (e.key === 'Escape') { closeHist(); input.focus(); }
-    if (e.key === 'Enter') { const first = histList.querySelector('.hi'); if (first) { vscode.postMessage({ type: 'open', id: first.dataset.id }); closeHist(); } }
+    if (e.key === 'Enter') { const first = histList.querySelector('.hi'); if (first) { track('ui_history_item_selected', { via: 'enter' }); vscode.postMessage({ type: 'open', id: first.dataset.id }); closeHist(); } }
   });
   // --- mode menu (like Claude Code's) ---------------------------------------------------------------------
   const IC = {
@@ -434,40 +503,47 @@
         <span class="mok">${k === ui.mode ? svg('check', 16) : ''}</span></div>`).join('')}
       <div class="mf">↑↓ choose · Enter select · Esc close</div>`;
   }
-  function setMode(k) { // optimistic: the button updates now, the host persists and confirms
+  function setMode(k, trigger) { // optimistic: the button updates now, the host persists and confirms
     if (!MODE_INFO[k]) return;
     ui.mode = k; renderMode();
-    vscode.postMessage({ type: 'setMode', mode: k });
+    track('ui_mode_selected', { mode: k, trigger: trigger || 'menu' });
+    vscode.postMessage({ type: 'setMode', mode: k, trigger: trigger || 'menu' });
   }
-  const cycleMode = () => setMode(MODE_ORDER[(MODE_ORDER.indexOf(ui.mode) + 1) % MODE_ORDER.length]);
-  const openMenu = () => { if (typeof closePops === "function") closePops(); menuIdx = Math.max(0, MODE_ORDER.indexOf(ui.mode)); renderMenu(); menu.hidden = false; };
-  const closeMenu = () => { menu.hidden = true; };
-  document.getElementById('send').onclick = e => { e.stopPropagation(); menu.hidden ? openMenu() : closeMenu(); };
+  const cycleMode = () => setMode(MODE_ORDER[(MODE_ORDER.indexOf(ui.mode) + 1) % MODE_ORDER.length], 'shift_tab');
+  const openMenu = () => {
+    if (typeof closePops === "function") closePops();
+    menuIdx = Math.max(0, MODE_ORDER.indexOf(ui.mode));
+    renderMenu();
+    if (menu.hidden) track('ui_mode_menu_opened', { current_mode: ui.mode });
+    menu.hidden = false;
+  };
+  const closeMenu = () => { if (!menu.hidden) track('ui_mode_menu_closed'); menu.hidden = true; };
+  document.getElementById('send').onclick = e => { e.stopPropagation(); track('ui_button_clicked', { button: 'mode' }); menu.hidden ? openMenu() : closeMenu(); };
   menu.onclick = e => {
     e.stopPropagation();
     const mo = e.target.closest('[data-mode]');
-    if (mo) { setMode(mo.dataset.mode); closeMenu(); input.focus(); }
+    if (mo) { setMode(mo.dataset.mode, 'menu_click'); closeMenu(); input.focus(); }
   };
   document.addEventListener('click', closeMenu);
   // Shift+Tab works wherever focus is (textarea, buttons, menu), like Claude Code.
   document.addEventListener('keydown', e => {
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault(); e.stopPropagation();
-      if (!menu.hidden) { menuIdx = (menuIdx + 1) % MODE_ORDER.length; setMode(MODE_ORDER[menuIdx]); }
+      if (!menu.hidden) { menuIdx = (menuIdx + 1) % MODE_ORDER.length; setMode(MODE_ORDER[menuIdx], 'shift_tab'); }
       else cycleMode();
       return;
     }
     if (menu.hidden) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault(); menuIdx = (menuIdx + (e.key === 'ArrowDown' ? 1 : MODE_ORDER.length - 1)) % MODE_ORDER.length; renderMenu();
-    } else if (e.key === 'Enter') { e.preventDefault(); setMode(MODE_ORDER[menuIdx]); closeMenu(); input.focus(); }
+    } else if (e.key === 'Enter') { e.preventDefault(); setMode(MODE_ORDER[menuIdx], 'menu_enter'); closeMenu(); input.focus(); }
   }, true);
 
   // The webview files load fresh from disk, but the extension host only updates on a window reload.
   // If they disagree, say so instead of silently half-working.
   const UI_VERSION = '0.7.0';
   const stale = document.getElementById('stale');
-  stale.querySelector('button').onclick = () => vscode.postMessage({ type: 'reload' });
+  stale.querySelector('button').onclick = () => { track('ui_button_clicked', { button: 'reload_stale' }); vscode.postMessage({ type: 'reload' }); };
 
   // --- composer toolbar: + menu, / commands, model picker -------------------------------------------------------------
   let attachments = [];
@@ -478,7 +554,12 @@
     atts.innerHTML = attachments.map((a, i) => `<span class="att">${attIcon(a.kind)} ${esc(a.label)}<button data-rm="${i}" title="Remove">×</button></span>`).join('');
     atts.hidden = !atts.innerHTML;
   }
-  atts.onclick = e => { const r = e.target.closest('[data-rm]'); if (!r) return; attachments.splice(+r.dataset.rm, 1); renderAtts(); input.focus(); };
+  atts.onclick = e => {
+    const r = e.target.closest('[data-rm]'); if (!r) return;
+    const [removed] = attachments.splice(+r.dataset.rm, 1);
+    if (removed) track('ui_attachment_removed', { kind: removed.kind });
+    renderAtts(); input.focus();
+  };
   handlers.attach = m => { for (const it of m.items) if (!attachments.some(a => a.label === it.label && a.path === it.path)) attachments.push(it); renderAtts(); input.focus(); };
   const toggleWeb = () => { input.value = withWeb(input.value, !hasWeb(input.value)); input.focus(); input.setSelectionRange(input.value.length, input.value.length); grow(); };
 
@@ -497,7 +578,9 @@
   const picon = k => `<svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">${PICON[k]}</svg>`;
   document.getElementById('plus').onclick = e => {
     e.stopPropagation();
+    track('ui_button_clicked', { button: 'plus' });
     if (!plusMenu.hidden) return closePops();
+    track('ui_plus_menu_opened', { has_web: hasWeb(input.value) });
     openPop(plusMenu, `<div class="pi" data-act="files">${picon('upload')}<span>Upload from computer</span></div>
       <div class="pi" data-act="context">${picon('context')}<span>Add context</span></div>
       <div class="pi" data-act="web">${picon('web')}<span>Browse the web</span>${hasWeb(input.value) ? '<span class="pk">on</span>' : ''}</div>`);
@@ -505,6 +588,7 @@
   plusMenu.addEventListener('click', e => {
     const a = e.target.closest('[data-act]')?.dataset.act; if (!a) return;
     closePops();
+    track('ui_plus_menu_selected', { action: a, web_enabled: a === 'web' ? !hasWeb(input.value) : undefined });
     if (a === 'files') vscode.postMessage({ type: 'pickFiles' });
     else if (a === 'context') vscode.postMessage({ type: 'pickContext' });
     else toggleWeb();
@@ -519,22 +603,29 @@
   };
   const atIcon = k => `<svg viewBox="0 0 16 16" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">${AT_ICON[k] || AT_ICON.file}</svg>`;
   let at = { tok: null, items: [], idx: 0, seq: 0, timer: null };
-  const closeAt = () => { clearTimeout(at.timer); at.tok = null; at.items = []; atMenu.hidden = true; };
+  const closeAt = (reason) => {
+    clearTimeout(at.timer);
+    if (!atMenu.hidden && reason !== 'picked') track('ui_at_picker_closed', { reason: reason || 'dismissed' });
+    at.tok = null; at.items = []; atMenu.hidden = true;
+  };
   function renderAt() {
-    if (!at.items.length) return closeAt();
+    if (!at.items.length) return closeAt('empty');
+    const wasHidden = atMenu.hidden;
     openPop(atMenu, at.items.map((it, i) => `<div class="pi at-i${i === at.idx ? ' hot' : ''}" data-i="${i}">${atIcon(it.kind)}<span class="an">${esc(it.name)}${it.kind === 'folder' ? '/' : ''}</span><span class="ad">${esc(it.dir || '')}</span></div>`).join(''));
+    if (wasHidden) track('ui_at_picker_opened', { query_len: at.tok?.q?.length || 0, result_count: at.items.length });
     atMenu.querySelector('.hot')?.scrollIntoView({ block: 'nearest' });
   }
   function updateAt() {
     const tok = atToken(input.value, input.selectionStart);
-    if (!tok || input.value.startsWith('/')) return closeAt();
+    if (!tok || input.value.startsWith('/')) return closeAt('cleared');
     at.tok = tok; clearTimeout(at.timer);
     at.timer = setTimeout(() => vscode.postMessage({ type: 'atQuery', q: tok.q, seq: ++at.seq }), 50);
   }
   handlers.atItems = m => { if (m.seq !== at.seq || !at.tok) return; at.items = m.items || []; at.idx = 0; renderAt(); };
   function chooseAt(i) {
     const it = at.items[i], tok = at.tok; if (!it || !tok) return;
-    closeAt();
+    track('ui_at_picker_picked', { kind: it.kind, query_len: tok.q.length, result_count: at.items.length });
+    closeAt('picked');
     if (it.kind === 'web') { // becomes the inline @browser: token
       input.value = input.value.slice(0, tok.start) + '@browser: ' + input.value.slice(tok.end).replace(/^ /, '');
       input.setSelectionRange(tok.start + 10, tok.start + 10);
@@ -558,20 +649,22 @@
   atMenu.addEventListener('click', e => { const it = e.target.closest('[data-i]'); if (it) chooseAt(+it.dataset.i); });
   input.addEventListener('input', updateAt);
   input.addEventListener('click', updateAt);
-  input.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== input) closeAt(); }, 120));
+  input.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== input) closeAt('blur'); }, 120));
 
   // models: ids from the current Claude family; '' = whatever the claude CLI defaults to
   const MODELS = [['', 'Default', 'Your Claude Code default'], ['claude-opus-5-5', 'Opus 5.5', 'Most capable'], ['claude-sonnet-5-5', 'Sonnet 5.5', 'Fast and capable'],
     ['claude-haiku-5-5', 'Haiku 5.5', 'Fastest'], ['claude-fable-5-2', 'Fable 5.2', '']];
   function openModelMenu() {
+    track('ui_model_menu_opened', { current_model: ui.model || 'default' });
     openPop(modelMenu, `<div class="ph">Model</div>` + MODELS.map(([id, name, d]) => `<div class="pi${id === ui.model ? ' sel' : ''}" data-model="${id}">
       <span class="pm"><b>${name}</b>${d ? `<small>${d}</small>` : ''}</span>${id === ui.model ? svg('check', 15) : ''}</div>`).join('')
       + `<div class="mf">Applies from the next message</div>`);
   }
-  document.getElementById('model').onclick = e => { e.stopPropagation(); modelMenu.hidden ? openModelMenu() : closePops(); };
+  document.getElementById('model').onclick = e => { e.stopPropagation(); track('ui_button_clicked', { button: 'model' }); modelMenu.hidden ? openModelMenu() : closePops(); };
   modelMenu.addEventListener('click', e => {
     const it = e.target.closest('[data-model]'); if (!it) return;
     ui.model = it.dataset.model; liveModel = ''; renderMode(); closePops(); input.focus();
+    track('ui_model_selected', { model: ui.model || 'default' });
     vscode.postMessage({ type: 'setModel', model: ui.model });
   });
 
@@ -580,9 +673,9 @@
     ['new', 'Start a new chat in a new tab', () => vscode.postMessage({ type: 'newTab' })],
     ['history', 'Open chat history', () => setTimeout(openHist)],
     ['model', 'Switch model', () => setTimeout(openModelMenu)],
-    ['drafts', 'Mode: drafts only', () => setMode('drafts')],
-    ['plan', 'Mode: plan first', () => setMode('plan')],
-    ['sends', 'Mode: sends on (live)', () => setMode('sends')],
+    ['drafts', 'Mode: drafts only', () => setMode('drafts', 'slash')],
+    ['plan', 'Mode: plan first', () => setMode('plan', 'slash')],
+    ['sends', 'Mode: sends on (live)', () => setMode('sends', 'slash')],
     ['web', 'Turn web browsing on or off', toggleWeb],
     ['attach', 'Upload files from your computer', () => vscode.postMessage({ type: 'pickFiles' })],
     ['context', 'Add a file or selection as context', () => vscode.postMessage({ type: 'pickContext' })],
@@ -591,44 +684,49 @@
     ['draft', 'Read a thread and draft a reply', 'Read this thread and draft a reply: '],
     ['dm', 'Draft a DM to someone', 'Draft a DM to u/'],
     ['leads', 'Find people to reach out to', 'Find people on Reddit to reach out to for '],
-    ['stop', 'Stop the current run', () => vscode.postMessage({ type: 'stop' })],
+    ['stop', 'Stop the current run', () => vscode.postMessage({ type: 'stop', source: 'slash' })],
   ];
   let slashIdx = 0, slashList = [];
-  function renderSlash(q) {
+  function renderSlash(q, trigger) {
     slashList = COMMANDS.filter(([n, d]) => n.startsWith(q) || (q.length > 1 && d.toLowerCase().includes(q)));
     if (!slashList.length) return closePops();
     slashIdx = Math.min(slashIdx, slashList.length - 1);
+    const wasHidden = slashMenu.hidden;
     openPop(slashMenu, `<div class="ph">Commands</div>` + slashList.map(([n, d, f], i) => `<div class="pi${i === slashIdx ? ' hot' : ''}" data-cmd="${n}">
       <span class="sn">/${n}</span><span class="sd">${esc(d)}</span>${typeof f === 'string' ? '<span class="pk">prompt</span>' : ''}</div>`).join(''));
+    if (wasHidden) track('ui_slash_menu_opened', { trigger: trigger || 'typing' });
     slashMenu.querySelector('.hot')?.scrollIntoView({ block: 'nearest' });
   }
-  function choose(cmd) {
+  function choose(cmd, trigger) {
     const c = COMMANDS.find(x => x[0] === cmd); if (!c) return false;
     closePops();
-    if (typeof c[2] === 'string') { input.value = c[2]; input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    const isPrompt = typeof c[2] === 'string';
+    track('ui_slash_command_executed', { command: cmd, kind: isPrompt ? 'prompt' : 'action', trigger: trigger || 'menu_click' });
+    if (isPrompt) { pendingSlash = cmd; input.value = c[2]; input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
     else { input.value = ''; c[2](); }
     input.dispatchEvent(new Event('input'));
     return true;
   }
-  function runSlash(t) { return /^\/\w+$/.test(t) && choose(t.slice(1).toLowerCase()); }
+  function runSlash(t, trigger) { return /^\/\w+$/.test(t) && choose(t.slice(1).toLowerCase(), trigger); }
   document.getElementById('slash').onclick = e => {
     e.stopPropagation();
+    track('ui_button_clicked', { button: 'slash' });
     if (!slashMenu.hidden) return closePops();
-    input.value = '/'; input.focus(); slashIdx = 0; renderSlash('');
+    input.value = '/'; input.focus(); slashIdx = 0; renderSlash('', 'button');
   };
-  slashMenu.addEventListener('click', e => { const it = e.target.closest('[data-cmd]'); if (it) choose(it.dataset.cmd); });
+  slashMenu.addEventListener('click', e => { const it = e.target.closest('[data-cmd]'); if (it) choose(it.dataset.cmd, 'menu_click'); });
   input.addEventListener('input', () => {
     const m = input.value.match(/^\/(\w*)$/);
-    if (m) renderSlash(m[1].toLowerCase()); else if (!slashMenu.hidden) closePops();
+    if (m) renderSlash(m[1].toLowerCase(), 'typing'); else if (!slashMenu.hidden) closePops();
   });
   document.addEventListener('keydown', e => {
     if (slashMenu.hidden) { if (e.key === 'Escape' && pops.some(p => !p.hidden)) { e.preventDefault(); e.stopPropagation(); closePops(); } return; }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault(); e.stopPropagation();
       slashIdx = (slashIdx + (e.key === 'ArrowDown' ? 1 : slashList.length - 1)) % slashList.length;
-      renderSlash((input.value.match(/^\/(\w*)$/) || [, ''])[1].toLowerCase());
+      renderSlash((input.value.match(/^\/(\w*)$/) || [, ''])[1].toLowerCase(), 'typing');
     } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
-      e.preventDefault(); e.stopPropagation(); choose(slashList[slashIdx][0]);
+      e.preventDefault(); e.stopPropagation(); choose(slashList[slashIdx][0], 'menu_key');
     } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePops(); }
   }, true);
   renderAtts();

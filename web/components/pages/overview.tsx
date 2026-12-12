@@ -1,6 +1,7 @@
 "use client";
 import { animate, useMotionValue, useTransform, motion } from "motion/react";
 import * as React from "react";
+import { track } from "@/lib/analytics";
 import { api } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import type { Overview as O } from "@/lib/types";
@@ -26,11 +27,26 @@ export function OverviewPage() {
   const [today, setToday] = React.useState<Record<string, number> | null>(null);
   const nav = useNav();
   // Loads now and again after each poll of the app's state, so the numbers stay current while the page is open.
+  const loadedOnce = React.useRef(false);
   React.useEffect(() => {
     if (!canAdmin) return;
     let live = true;
     const load = () => {
-      api<O>("GET", "/overview").then((x) => { if (live) { setO(x); setErr(""); } }).catch((e) => live && setErr(e.message));
+      api<O>("GET", "/overview").then((x) => {
+        if (!live) return;
+        setO(x);
+        setErr("");
+        if (!loadedOnce.current) {
+          loadedOnce.current = true;
+          track("overview_loaded", {
+            profiles_count: x.profiles,
+            members_count: x.members,
+            running_count: x.running.length,
+            open_invites_count: x.open_invites,
+            without_key_count: x.members_without_key.length,
+          });
+        }
+      }).catch((e) => live && setErr(e.message));
       api<Brain>("GET", "/pigeon/brain?days=1&limit=1").then((b) => live && setToday(b.summary.by_kind || {})).catch(() => live && setToday(null));
     };
     load();
@@ -42,7 +58,7 @@ export function OverviewPage() {
   return (
     <>
       <PageHead title="Overview" sub="How the team is doing right now."
-        actions={<IconButton icon={History} label="Activity history" onClick={() => nav("activity")} />} />
+        actions={<IconButton icon={History} label="Activity history" onClick={() => { track("overview_activity_clicked"); nav("activity"); }} />} />
       {today && (
         <div className="mb-6">
           <h2 className="mb-3 text-lg font-semibold">Today, across the team</h2>

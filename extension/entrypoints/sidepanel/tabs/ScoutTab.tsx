@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { packProspects, unpackProspects } from '../../../lib/scout/pack';
 import { getContacted, putLead, getSettings, DEFAULT_SCOUT_CFG, EMPTY_SCOUT, listLeads } from '../../../lib/storage';
+import { classifyError, track } from '../../../lib/telemetry';
 import { useLeads, useStore } from '../../../lib/useStore';
 import type { ScoutConfig } from '../../../lib/types';
 import { DEFAULT_SETTINGS } from '../../../lib/storage';
@@ -40,25 +41,55 @@ export default function ScoutTab({ goto }: { goto: (t: string) => void }) {
   const reach = scout.filter((l) => l.status === 'queued' || l.status === 'draft' || l.status === 'ready').length;
 
   const think = async () => {
+    const started = Date.now();
     setBusy('think');
     setMsg(null);
     await setCfg({ ...cfg, icp: icpText.trim() });
+    track('scout_think_started', { icp_len: icpText.trim().length });
     const r = await send<{ problems: number }>({ type: 'scout:think', icp: icpText });
     setBusy('');
     say('think', r.ok ? 'success' : 'error', r.ok ? `Worked out ${r.problems} problems. Switch off any that are wrong, then find people.` : r.error ?? 'Failed');
+    track('scout_think_finished', {
+      ok: r.ok,
+      problems_count: r.ok ? r.problems : 0,
+      duration_ms: Date.now() - started,
+      ...(r.ok ? {} : classifyError(r.error ?? 'Failed')),
+    });
   };
   const start = async () => {
     setMsg(null);
     await setCfg({ ...cfg, icp: icpText.trim() });
+    track('scout_start_clicked', { where: settings.scoutUrl ? 'backend' : 'browser', has_map: !!map });
     const r = await send({ type: 'scout:start' });
-    if (!r.ok) say('run', 'error', r.error ?? 'Could not start');
+    if (!r.ok) {
+      say('run', 'error', r.error ?? 'Could not start');
+      track('scout_start_failed', { ...classifyError(r.error ?? 'Could not start') });
+    }
   };
   const act = async (id: string, type: string, done: (r: any) => string) => {
+    const started = Date.now();
     setBusy(id);
     setMsg(null);
+    if (id === 'write') track('scout_write_queued_clicked', { queued_count: noMsg });
+    else if (id === 'posts') track('scout_posts_clicked');
     const r = await send<any>({ type });
     setBusy('');
     say(id, r.ok ? 'success' : 'error', r.ok ? done(r) : r.error ?? 'Failed');
+    if (id === 'write') {
+      track('scout_write_queued_finished', {
+        ok: r.ok,
+        written_count: r.ok ? r.written : 0,
+        duration_ms: Date.now() - started,
+        ...(r.ok ? {} : classifyError(r.error ?? 'Failed')),
+      });
+    } else if (id === 'posts') {
+      track('scout_posts_finished', {
+        ok: r.ok,
+        posts_count: r.ok ? r.posts : 0,
+        duration_ms: Date.now() - started,
+        ...(r.ok ? {} : classifyError(r.error ?? 'Failed')),
+      });
+    }
   };
 
   const exportPacks = async () => {
@@ -68,6 +99,7 @@ export default function ScoutTab({ goto }: { goto: (t: string) => void }) {
       const p = packProspects(all, Date.now(), n > 1 ? { index: i, of: n } : undefined);
       download(`pigeon-prospects${n > 1 ? `-${i + 1}of${n}` : ''}-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(p, null, 1));
     }
+    track('scout_pack_exported', { file_count: n, leads_count: reach });
     say('pack', 'success', `Exported ${reach} people${n > 1 ? ` split into ${n} files, one per browser profile` : ''}. Import the file in each profile's Pigeon.`);
   };
   const importPack = async (f: File | undefined) => {
@@ -77,16 +109,26 @@ export default function ScoutTab({ goto }: { goto: (t: string) => void }) {
       for (const u of await getContacted()) known.add(u);
       const { leads: add, skipped } = unpackProspects(await f.text(), known, (await getSettings()).myUsername);
       for (const l of add) await putLead(l);
+      track('scout_pack_imported', { ok: true, imported_count: add.length, skipped_count: skipped.length });
       say('pack', 'success', `Imported ${add.length} people${skipped.length ? `, skipped ${skipped.length} (already known, or invalid)` : ''}. Their messages wait for your approval in Review.`);
     } catch (e) {
+      track('scout_pack_imported', { ok: false, ...classifyError(e) });
       say('pack', 'error', (e as Error).message);
     }
   };
 
-  const patchProblem = (id: string, on: boolean) => map && setMap({ ...map, problems: map.problems.map((p) => (p.id === id ? { ...p, enabled: on } : p)) });
+  const patchProblem = (id: string, on: boolean) => {
+    const prob = map?.problems.find((p) => p.id === id);
+    track('scout_problem_toggled', { problem_id: id, enabled: on, severity: prob?.severity });
+    if (map) setMap({ ...map, problems: map.problems.map((p) => (p.id === id ? { ...p, enabled: on } : p)) });
+  };
   const num = (k: 'days' | 'maxSearches' | 'maxProspects', min: number, max: number) => (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = Number(e.target.value);
-    if (Number.isFinite(v) && v >= min && v <= max) setCfg({ ...cfg, [k]: Math.round(v) });
+    if (Number.isFinite(v) && v >= min && v <= max) {
+      const val = Math.round(v);
+      track('scout_config_changed', { setting: k, value: val });
+      setCfg({ ...cfg, [k]: val });
+    }
   };
 
   return (
@@ -135,14 +177,14 @@ export default function ScoutTab({ goto }: { goto: (t: string) => void }) {
           <Field label="Searches"><input type="text" inputMode="numeric" defaultValue={cfg.maxSearches} onChange={num('maxSearches', 5, 120)} /></Field>
           <Field label="Max people"><input type="text" inputMode="numeric" defaultValue={cfg.maxProspects} onChange={num('maxProspects', 5, 300)} /></Field>
         </div>
-        <Toggle checked={cfg.mineComments} onChange={(v) => setCfg({ ...cfg, mineComments: v })} label="Read the comments too" hint="Takes commenters whose own words show the situation." />
-        <Toggle checked={cfg.expand} onChange={(v) => setCfg({ ...cfg, expand: v })} label="Find more people like the best ones" hint="Asks the model how other people in the same spot would phrase it, and searches again." />
-        <Toggle checked={cfg.writeMessages} onChange={(v) => setCfg({ ...cfg, writeMessages: v })} label="Write the comment and DM for each good lead" hint="Drafts wait in Review for your approval." />
+        <Toggle checked={cfg.mineComments} onChange={(v) => { track('scout_config_changed', { setting: 'mineComments', value: v }); setCfg({ ...cfg, mineComments: v }); }} label="Read the comments too" hint="Takes commenters whose own words show the situation." />
+        <Toggle checked={cfg.expand} onChange={(v) => { track('scout_config_changed', { setting: 'expand', value: v }); setCfg({ ...cfg, expand: v }); }} label="Find more people like the best ones" hint="Asks the model how other people in the same spot would phrase it, and searches again." />
+        <Toggle checked={cfg.writeMessages} onChange={(v) => { track('scout_config_changed', { setting: 'writeMessages', value: v }); setCfg({ ...cfg, writeMessages: v }); }} label="Write the comment and DM for each good lead" hint="Drafts wait in Review for your approval." />
         <div className="row mt-8">
           {!sc.running ? (
             <button className="btn pri grow" disabled={!map && !icpText.trim()} onClick={start}>{map ? 'Find people' : 'Think, then find people'}</button>
           ) : (
-            <button className="btn danger solid grow" onClick={() => send({ type: 'scout:stop' })}>Stop</button>
+            <button className="btn danger solid grow" onClick={() => { track('scout_stop_clicked', { phase: sc.phase }); send({ type: 'scout:stop' }); }}>Stop</button>
           )}
         </div>
         {sc.running && (

@@ -12,6 +12,7 @@ import { thinkProblems } from './problems';
 import { getJob, startJob, stopJob } from './remote';
 import { Blocked } from './search';
 import { writeProblemPosts } from './write';
+import { classifyError, track } from '../telemetry';
 
 let stopFlag = false;
 let running = false;
@@ -73,6 +74,7 @@ async function runLocal(deps: Deps) {
     saveLead: async (l) => { await importLead(l, contacted); },
     saveSeen: () => store.set('scoutSeen', [...io.seen].slice(-4000)),
     saveMap: (m) => store.set('problemMap', m),
+    onEvent: (ev, props) => track(ev, props),
   };
   await runScout(io, deps, { cfg, product: await store.get('product'), map: await store.get('problemMap'), gapMs: BROWSER_GAP_MS });
 }
@@ -115,13 +117,22 @@ async function runRemote(url: string, token: string, key: string) {
 }
 
 // ---------------------------------------------------------------- start / stop / resume
-async function guarded(fn: () => Promise<void>) {
+async function guarded(where: 'backend' | 'browser', fn: () => Promise<void>) {
+  const startedAt = Date.now();
   keepalive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 10_000);
+  let ok = true;
+  let stopReason: 'completed' | 'stopped' | 'blocked' | 'error' = 'completed';
+  let errInfo: { error_kind?: string; error_message?: string } = {};
   try {
     await fn();
   } catch (e) {
-    if (e instanceof Stop) store.log('info', 'Scout stopped');
-    else {
+    if (e instanceof Stop) {
+      stopReason = 'stopped';
+      store.log('info', 'Scout stopped');
+    } else {
+      ok = false;
+      stopReason = e instanceof Blocked ? 'blocked' : 'error';
+      errInfo = classifyError(e);
       const m = (e as Error).message ?? String(e);
       store.log(e instanceof Blocked ? 'warn' : 'error', `Scout: ${m}`);
       await upd({ error: m });
@@ -131,6 +142,21 @@ async function guarded(fn: () => Promise<void>) {
     keepalive = null;
     running = false;
     await upd({ running: false, phase: 'idle', finishedAt: Date.now(), jobId: undefined });
+    track('scout_finished', {
+      where,
+      ok,
+      stop_reason: stopReason,
+      duration_ms: Date.now() - startedAt,
+      searches_done: state.searches.done,
+      searches_total: state.searches.total,
+      candidates_count: state.candidates,
+      read_count: state.read,
+      good_count: state.found.good,
+      maybe_count: state.found.maybe,
+      long_count: state.found.long,
+      written_count: state.written,
+      ...errInfo,
+    });
   }
 }
 
@@ -142,12 +168,23 @@ export async function startScout(deps: Deps = browserDeps): Promise<{ ok: boolea
   const remote = s.scoutUrl.trim();
   if (!remote && !s.deepseekKey) return { ok: false, error: 'Add your DeepSeek key in Settings, or set a scout backend address.' };
   if (remote && !s.scoutToken) return { ok: false, error: 'Add the scout backend token in Settings.' };
+  const where: 'backend' | 'browser' = remote ? 'backend' : 'browser';
+  const cfg = { ...DEFAULT_SCOUT_CFG, ...(await store.get('scoutCfg')) };
   running = true;
   stopFlag = false;
-  state = { ...EMPTY_STATE, running: true, phase: remote ? 'sending to the backend' : 'starting', startedAt: Date.now(), where: remote ? 'backend' : 'browser' };
+  state = { ...EMPTY_STATE, running: true, phase: remote ? 'sending to the backend' : 'starting', startedAt: Date.now(), where };
   await store.set('scout', state);
   store.log('info', remote ? 'Scout started on the backend' : 'Scout started in the browser (signed out)');
-  void guarded(() => (remote ? runRemote(remote, s.scoutToken, s.deepseekKey) : runLocal(deps)));
+  track('scout_started', {
+    where,
+    days: cfg.days,
+    max_searches: cfg.maxSearches,
+    max_prospects: cfg.maxProspects,
+    mine_comments: cfg.mineComments,
+    expand: cfg.expand,
+    write_messages: cfg.writeMessages,
+  });
+  void guarded(where, () => (remote ? runRemote(remote, s.scoutToken, s.deepseekKey) : runLocal(deps)));
   return { ok: true };
 }
 
@@ -162,7 +199,8 @@ export async function resumeScout() {
   running = true;
   stopFlag = false;
   state = st;
-  void guarded(() => follow(s.scoutUrl.trim(), s.scoutToken, st.jobId!));
+  track('scout_resumed', { where: 'backend' });
+  void guarded('backend', () => follow(s.scoutUrl.trim(), s.scoutToken, st.jobId!));
 }
 
 // ---------------------------------------------------------------- one-off helpers (model only; no Reddit login involved)

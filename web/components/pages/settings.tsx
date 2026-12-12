@@ -3,7 +3,8 @@ import * as D from "@radix-ui/react-dialog";
 import { Laptop, LogOut, Moon, Palette, Pencil, Sun, Terminal, UserRound, X } from "lucide-react";
 import * as React from "react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { getAnalyticsStatus, setAnalyticsOpt, track } from "@/lib/analytics";
+import { api, ApiError, classifyError } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import { getTheme, setTheme, type Theme } from "@/lib/theme";
 import type { LoggingConfig, LoggingKey, LoggingPreset } from "@/lib/types";
@@ -11,7 +12,7 @@ import { Callout, SkeletonRows } from "../ui/bits";
 import { Button, IconButton } from "../ui/button";
 import { Switch } from "../ui/checkbox";
 import { Input, Select } from "../ui/field";
-import { SettingsGroup, SettingsNav, SettingsNavItem, SettingsNavSeparator, SettingsPane, SettingsPanel, SettingsRow, SettingsSegmented } from "../ui/settings-panel";
+import { SettingsGroup, SettingsNav, SettingsNavItem, SettingsNavSeparator, SettingsPane, SettingsPanel, SettingsRow, SettingsSegmented, SettingsSwitch } from "../ui/settings-panel";
 import { Automation, InPane, Invites, Members } from "./team";
 
 export type SectionId = "profile" | "appearance" | "automation";
@@ -32,13 +33,26 @@ function NameRow() {
   const { s, refresh } = usePigeon();
   const [editing, setEditing] = React.useState(false);
   const [val, setVal] = React.useState(""); const [err, setErr] = React.useState(""); const [busy, setBusy] = React.useState(false);
-  const start = () => { setVal(s.me?.name ?? ""); setErr(""); setEditing(true); };
+  const start = () => { track("profile_name_edit_started"); setVal(s.me?.name ?? ""); setErr(""); setEditing(true); };
+  const cancel = () => { track("profile_name_edit_cancelled"); setEditing(false); };
   const save = async () => {
     const name = val.trim();
     if (!name) return setErr("Enter a name.");
     setBusy(true);
-    try { await api("PATCH", "/me", { name }); await refresh(); toast.success("Name saved"); setEditing(false); }
-    catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+    try {
+      await api("PATCH", "/me", { name });
+      await refresh();
+      toast.success("Name saved");
+      track("toast_shown", { toast_type: "success", toast_id: "profile_name_saved" });
+      track("profile_name_saved", { ok: true, name_len: name.length });
+      setEditing(false);
+    }
+    catch (e) {
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      track("profile_name_saved", { ok: false, error_kind: classifyError(msg, status) });
+      setErr(msg);
+    } finally { setBusy(false); }
   };
   if (!editing) {
     return (
@@ -53,11 +67,11 @@ function NameRow() {
       <form className="flex w-full flex-wrap items-start gap-2" onSubmit={(e) => { e.preventDefault(); void save(); }}>
         <div className="min-w-56 flex-1">
           <Input id="settings_name" autoFocus maxLength={80} autoComplete="name" value={val} aria-label="Name" aria-invalid={!!err}
-            onChange={(e) => { setVal(e.target.value); setErr(""); }} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setEditing(false); } }} />
+            onChange={(e) => { setVal(e.target.value); setErr(""); }} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); } }} />
           {err && <p className="mt-1.5 text-xs text-bad">{err}</p>}
         </div>
         <Button type="submit" variant="primary" loading={busy}>Save</Button>
-        <Button type="button" onClick={() => setEditing(false)}>Cancel</Button>
+        <Button type="button" onClick={cancel}>Cancel</Button>
       </form>
     </SettingsRow>
   );
@@ -66,6 +80,35 @@ function NameRow() {
 function Profile() {
   const { s, act } = usePigeon();
   const team = s.me?.teams.find((t) => t.id === s.team);
+  const [telemetryOn, setTelemetryOn] = React.useState<boolean>(false);
+  const [telemetryHasKey, setTelemetryHasKey] = React.useState<boolean | null>(null);
+  const [telemetryBusy, setTelemetryBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    let live = true;
+    getAnalyticsStatus().then((st) => {
+      if (!live) return;
+      setTelemetryOn(st.enabled);
+      setTelemetryHasKey(st.has_key);
+    });
+    return () => { live = false; };
+  }, []);
+
+  const toggleTelemetry = async (next: boolean) => {
+    setTelemetryBusy(true);
+    if (!next) track("setting_changed", { setting: "share_usage_analytics", value: false });
+    const res = await setAnalyticsOpt(next);
+    setTelemetryBusy(false);
+    if (!res.ok) {
+      toast.error("Couldn't save analytics preference.");
+      return;
+    }
+    setTelemetryOn(next ? res.enabled || next : false);
+    setTelemetryHasKey(res.has_key);
+    if (next) track("setting_changed", { setting: "share_usage_analytics", value: true });
+    toast.success(next ? "Usage analytics turned on" : "Usage analytics turned off");
+  };
+
   return (
     <>
       <SettingsGroup title="Account">
@@ -74,9 +117,18 @@ function Profile() {
         <SettingsRow label="Team"><Value>{team?.name ?? "None"}</Value></SettingsRow>
         <SettingsRow label="This computer"><Value>{s.device}</Value></SettingsRow>
       </SettingsGroup>
+      <SettingsGroup title="Privacy">
+        <SettingsRow
+          label="Share usage analytics"
+          description="Help improve Pigeon with anonymous usage data. Messages, proxies, keys and usernames are never sent."
+          note={telemetryHasKey === false ? "Analytics key is not configured in this environment." : undefined}
+        >
+          <SettingsSwitch aria-label="Share usage analytics" checked={telemetryOn} disabled={telemetryHasKey === null || telemetryBusy} onCheckedChange={toggleTelemetry} />
+        </SettingsRow>
+      </SettingsGroup>
       <SettingsGroup title="Session">
         <SettingsRow label="Sign out" description="Signs Pigeon out on this computer. Open browsers stay open.">
-          <Button size="sm" onClick={() => act(() => api("POST", "/logout"))}><LogOut aria-hidden /> Sign out</Button>
+          <Button size="sm" onClick={() => { track("auth_signout_clicked"); act(() => api("POST", "/logout")); }}><LogOut aria-hidden /> Sign out</Button>
         </SettingsRow>
       </SettingsGroup>
     </>
@@ -89,7 +141,7 @@ function Appearance() {
   return (
     <SettingsGroup>
       <SettingsRow label="Theme" description="System follows this computer's light or dark setting.">
-        <SettingsSegmented value={t} onValueChange={(v) => { setTheme(v as Theme); setT(v as Theme); }} options={[
+        <SettingsSegmented value={t} onValueChange={(v) => { track("setting_changed", { setting: "theme", value: v }); setTheme(v as Theme); setT(v as Theme); }} options={[
           { value: "system", label: "System", icon: <Laptop /> },
           { value: "light", label: "Light", icon: <Sun /> },
           { value: "dark", label: "Dark", icon: <Moon /> },
@@ -119,7 +171,7 @@ export function ActivityLogPane() {
   }, []);
   React.useEffect(load, [load]);
 
-  if (loadErr) return <Callout tone="bad" action={<Button size="sm" onClick={load}>Try again</Button>}>Couldn&apos;t load the activity log settings. {loadErr}</Callout>;
+  if (loadErr) return <Callout tone="bad" action={<Button size="sm" onClick={() => { track("activity_log_retry_clicked"); load(); }}>Try again</Button>}>Couldn&apos;t load the activity log settings. {loadErr}</Callout>;
   if (!opts || !cfg) return <SkeletonRows n={4} />;
 
   const saved = opts.config;
@@ -134,8 +186,13 @@ export function ActivityLogPane() {
       const r = await api<{ config: LoggingConfig }>("PUT", "/logging", { config: { ...cfg, preset } });
       setOpts({ ...opts, config: r.config }); setCfg(r.config);
       toast.success("Activity log settings saved for the team");
+      track("toast_shown", { toast_type: "success", toast_id: "activity_log_saved" });
+      track("activity_log_settings_saved", { preset, ok: true });
     } catch (e) {
-      toast.error(`Couldn't save: ${(e as Error).message}`);
+      const msg = (e as Error).message;
+      const status = e instanceof ApiError ? e.status : 0;
+      toast.error(`Couldn't save: ${msg}`);
+      track("activity_log_settings_saved", { preset, ok: false, error_kind: classifyError(msg, status) });
     } finally { setSaving(false); }
   };
 
@@ -145,12 +202,12 @@ export function ActivityLogPane() {
         <SettingsRow stacked label="Preset" description="Start from a preset, then turn single items on or off below.">
           <div className="flex flex-wrap items-center gap-2">
             <Select id="log_preset" density="sm" className="w-auto min-w-56" disabled={!canAdmin || saving} value={preset}
-              onChange={(e) => { const p = opts.presets.find((x) => x.id === e.target.value); if (p) setCfg({ ...p.values }); }}>
+              onChange={(e) => { const p = opts.presets.find((x) => x.id === e.target.value); if (p) { track("setting_changed", { setting: "activity_log_preset", value: p.id }); setCfg({ ...p.values }); } }}>
               {opts.presets.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
               {preset === "custom" && <option value="custom">Custom</option>}
             </Select>
             {canAdmin && <Button size="sm" variant="primary" loading={saving} disabled={!dirty} onClick={save}>Save</Button>}
-            {canAdmin && dirty && !saving && <Button size="sm" variant="ghost" onClick={() => setCfg(saved)}>Discard</Button>}
+            {canAdmin && dirty && !saving && <Button size="sm" variant="ghost" onClick={() => { track("activity_log_settings_discarded", { preset }); setCfg(saved); }}>Discard</Button>}
           </div>
         </SettingsRow>
       </SettingsGroup>
@@ -158,7 +215,7 @@ export function ActivityLogPane() {
         <SettingsGroup key={g.title} title={g.title}>
           {g.options.map((o) => (
             <SettingsRow key={o.key} label={o.label} description={o.description}>
-              <Switch aria-label={o.label} disabled={!canAdmin || saving} checked={cfg[o.key]} onChange={() => setCfg({ ...cfg, [o.key]: !cfg[o.key] })} />
+              <Switch aria-label={o.label} disabled={!canAdmin || saving} checked={cfg[o.key]} onChange={() => { track("setting_changed", { setting: o.key, value: !cfg[o.key] }); setCfg({ ...cfg, [o.key]: !cfg[o.key] }); }} />
             </SettingsRow>
           ))}
         </SettingsGroup>

@@ -1,5 +1,14 @@
 import { defineConfig } from 'wxt';
 
+const posthogOrigin = (() => {
+  const raw = (process.env.WXT_POSTHOG_HOST || 'https://us.i.posthog.com').trim();
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return 'https://us.i.posthog.com';
+  }
+})();
+
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
   manifest: ({ browser }) => ({
@@ -15,6 +24,8 @@ export default defineConfig({
       'https://old.reddit.com/*',
       'https://chat.reddit.com/*',
       'https://api.deepseek.com/*',
+      'http://127.0.0.1/*',
+      `${posthogOrigin}/*`,
     ],
     // Needed only to read the user's product website during onboarding; requested at click time.
     optional_host_permissions: ['https://*/*', 'http://*/*'],

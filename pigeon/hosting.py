@@ -81,11 +81,16 @@ def main(env: dict | None = None) -> int:
     env = os.environ if env is None else env
     app = (env.get("PIGEON_APP_URL") or "http://127.0.0.1:4410").rstrip("/")
     http = httpx.Client(base_url=app, headers={"X-Pigeon": "1"}, timeout=60.0, trust_env=False)  # the app is local: never through a proxy
+    from . import analytics as an
+    t0 = time.perf_counter()
     try:
-        bootstrap(http, server_url=(env.get("PIGEON_SERVER_URL") or "http://127.0.0.1:4400").rstrip("/"),
-                  email=env.get("PIGEON_OWNER_EMAIL", ""), password=env.get("PIGEON_OWNER_PASSWORD", ""),
-                  team_name=env.get("PIGEON_TEAM_NAME") or "Team")
+        out = bootstrap(http, server_url=(env.get("PIGEON_SERVER_URL") or "http://127.0.0.1:4400").rstrip("/"),
+                        email=env.get("PIGEON_OWNER_EMAIL", ""), password=env.get("PIGEON_OWNER_PASSWORD", ""),
+                        team_name=env.get("PIGEON_TEAM_NAME") or "Team")
     except SetupError as e:
+        an.track("host_init_finished", ok=False, error_kind="setup_error", duration_ms=int((time.perf_counter() - t0) * 1000))
         print(f"host-init: {e}", flush=True)
         return 1
+    an.track("host_init_finished", ok=True, step_count=len(out["did"]), is_already=out["already"],
+             duration_ms=int((time.perf_counter() - t0) * 1000))
     return 0

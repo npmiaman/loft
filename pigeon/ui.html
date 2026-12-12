@@ -778,5 +778,66 @@ function pgBrain() {
 // The 3-second refresh redraws #app; skip it while you're typing or have a menu or select open, so nothing is yanked away.
 setInterval(() => { if (S && S.signed_in && tab === "profiles" && !$("#dlg").open && !document.querySelector(".menu.open") && !editing()) load().catch(() => {}); }, 3000);
 </script>
+<script>
+/* Product analytics (docs/ANALYTICS.md). posthog-js loads only when the app says analytics is on (a key is set and the person has not
+   opted out). Session replay masks every input; elements marked data-ph-mask or .ph-no-capture are masked/blocked. */
+(function () {
+  const PH = window.PH = { capture() {} };
+  const FORBID = /(pass|secret|token|cookie|proxy_url|proxy$|key$|apikey|api_key|auth|fingerprint|invite|passphrase|text|body|content|message$|prompt|draft|html|username|email_body)/i;
+  const allowed = k => k.startsWith("$") || /(_count|_len|_ms)$/.test(k) || /^(has_|is_)/.test(k) || k === "error_message";
+  const cleanUrl = s => { try { const u = new URL(s); return u.origin + u.pathname; } catch (e) { return s.split("?")[0].split("#")[0]; } };
+  const clean = v => typeof v !== "string" ? v : (/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? cleanUrl(v) : v).slice(0, 200);
+  function beforeSend(ev) {
+    try {
+      const p = ev && ev.properties;
+      if (p) for (const k of Object.keys(p)) {
+        if (!allowed(k) && FORBID.test(k)) { delete p[k]; continue; }
+        if (/url|referrer|pathname/i.test(k) && typeof p[k] === "string") p[k] = cleanUrl(p[k]);
+        else if (!k.startsWith("$")) p[k] = clean(p[k]);
+      }
+      if (ev && ev.$set) for (const k of Object.keys(ev.$set)) if (/url|referrer/i.test(k) && typeof ev.$set[k] === "string") ev.$set[k] = cleanUrl(ev.$set[k]);
+      if (ev && ev.$set_once) for (const k of Object.keys(ev.$set_once)) if (/url|referrer/i.test(k) && typeof ev.$set_once[k] === "string") ev.$set_once[k] = cleanUrl(ev.$set_once[k]);
+    } catch (e) {}
+    return ev;
+  }
+  fetch("/api/telemetry/config", { headers: { "X-Pigeon": "1" } }).then(r => r.ok ? r.json() : null).then(cfg => {
+    if (!cfg || !cfg.enabled || !cfg.key) return;
+    !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagPayload isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey getNextSurveyStep identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
+    const identified = /^u:/.test(cfg.distinct_id || "");
+    posthog.init(cfg.key, {
+      api_host: "/ingest", ui_host: cfg.host.replace(".i.posthog.com", ".posthog.com"), person_profiles: "always", autocapture: true, capture_pageview: false, capture_pageleave: true,
+      capture_exceptions: true, bootstrap: { distinctID: cfg.distinct_id, isIdentifiedID: identified }, before_send: beforeSend,
+      disable_session_recording: !cfg.replay,
+      session_recording: { maskAllInputs: true, maskTextSelector: "[data-ph-mask], .ph-no-capture", blockSelector: ".ph-no-capture" },
+    });
+    posthog.register(Object.assign({}, cfg.super || {}, { surface: "legacy_ui" }));
+    if (identified) posthog.identify(cfg.distinct_id, cfg.person || {});
+    if (cfg.groups && cfg.groups.team) posthog.group("team", cfg.groups.team);
+    PH.capture = (e, p) => { try { posthog.capture(e, p || {}); } catch (x) {} };
+    view(true);
+  }).catch(() => {});
+
+  // a $pageview for each screen (login, no team, profiles, team, activity, overview), and the dialogs that open on top of it
+  let last = null;
+  function view(force) {
+    try {
+      const v = !S ? "loading" : !S.signed_in ? "login" : !(S.me && S.me.teams && S.me.teams.length) ? "no_team" : tab;
+      if (v === last && !force) return;
+      last = v;
+      PH.capture("$pageview", { $current_url: location.origin + "/legacy#" + v, screen: v });
+    } catch (e) {}
+  }
+  const wrap = (name, fn) => { const orig = window[name]; if (typeof orig !== "function") return; window[name] = function () { try { fn.apply(this, arguments); } catch (e) {} return orig.apply(this, arguments); }; };
+  const rendered = window.render;
+  if (typeof rendered === "function") window.render = function () { const r = rendered.apply(this, arguments); view(false); return r; };
+  let open = null;
+  ["newDlg", "bulkDlg", "editDlg", "shareDlg", "cookieDlg", "exportDlg", "importDlg"].forEach(n =>
+    wrap(n, () => { open = n.replace(/Dlg$/, ""); PH.capture("dialog_opened", { dialog: open, screen: last }); }));
+  wrap("close_", () => { if (open) PH.capture("dialog_closed", { dialog: open, screen: last }); open = null; });
+  wrap("notice", (msg, bad) => PH.capture(bad ? "ui_error_shown" : "ui_notice_shown", { screen: last, message_len: String(msg || "").length }));
+  wrap("login", signup => PH.capture("login_submitted", { is_signup: !!signup }));
+  wrap("toggleMenu", () => PH.capture("row_menu_opened", { screen: last }));
+})();
+</script>
 </body>
 </html>

@@ -1,11 +1,13 @@
 // Turn an uploaded file into text, entirely inside the browser. Nothing is uploaded anywhere except the final text, which goes
 // to the LLM when the plan is built. Runs in an extension page (needs Worker/canvas): the side panel.
+import { classifyError, track } from '../telemetry';
 import { htmlText, officeText, rtfText } from './office';
 
 export interface Extracted {
   text: string;
   via: string;
   note?: string;
+  pageCount?: number;
 }
 
 export const MAX_FILE_BYTES = 30 * 1024 * 1024;
@@ -20,16 +22,44 @@ const IMAGE = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic']);
 const PLAIN = new Set(['txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'text']);
 
 export async function extractFile(file: File, onStatus: (s: string) => void = () => {}): Promise<Extracted> {
-  if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name} is ${(file.size / 1048576).toFixed(0)} MB; the limit is ${MAX_FILE_BYTES / 1048576} MB.`);
+  const started = Date.now();
   const e = ext(file.name);
   const type = file.type;
+  try {
+    const res = await extractFileInner(file, e, type, onStatus);
+    track('sop_file_extracted', {
+      ok: true,
+      file_ext: e || 'unknown',
+      via: res.via,
+      file_bytes: file.size,
+      chars_count: res.text.length,
+      page_count: res.pageCount ?? 1,
+      ocr_used: res.via === 'image-ocr' || res.via === 'pdf-ocr',
+      duration_ms: Date.now() - started,
+    });
+    return res;
+  } catch (err) {
+    track('sop_file_extracted', {
+      ok: false,
+      file_ext: e || 'unknown',
+      file_bytes: file.size,
+      ocr_used: IMAGE.has(e) || type.startsWith('image/'),
+      duration_ms: Date.now() - started,
+      ...classifyError(err),
+    });
+    throw err;
+  }
+}
+
+async function extractFileInner(file: File, e: string, type: string, onStatus: (s: string) => void): Promise<Extracted> {
+  if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name} is ${(file.size / 1048576).toFixed(0)} MB; the limit is ${MAX_FILE_BYTES / 1048576} MB.`);
 
   if (IMAGE.has(e) || type.startsWith('image/')) {
     if (e === 'heic' || type === 'image/heic') throw new Error("HEIC photos can't be read in the browser. Export it as JPG or PNG first.");
     onStatus(`Reading text from ${file.name} (OCR)…`);
     const text = await ocr(file, onStatus);
     if (text.trim().length < 20) throw new Error(`Couldn't find readable text in ${file.name}. OCR works on printed or typed text; handwriting and very small, blurry or angled photos usually fail.`);
-    return { text, via: 'image-ocr', note: 'OCR can misread characters; check the text.' };
+    return { text, via: 'image-ocr', note: 'OCR can misread characters; check the text.', pageCount: 1 };
   }
   if (e === 'pdf' || type === 'application/pdf') return pdf(file, onStatus);
   if (e === 'docx' || e === 'xlsx' || e === 'pptx') {
@@ -75,7 +105,7 @@ async function pdf(file: File, onStatus: (s: string) => void): Promise<Extracted
   const note = doc.numPages > pages ? `Only the first ${pages} of ${doc.numPages} pages were read.` : undefined;
   const text = parts.join('\n\n');
   // a scanned PDF has pages but (almost) no text layer: render the pages and OCR them
-  if (text.replace(/\s/g, '').length >= 40 * Math.min(pages, 3)) return { text, via: 'pdf', note };
+  if (text.replace(/\s/g, '').length >= 40 * Math.min(pages, 3)) return { text, via: 'pdf', note, pageCount: doc.numPages };
 
   const ocrPages = Math.min(pages, MAX_OCR_PAGES);
   const out: string[] = [];
@@ -92,7 +122,7 @@ async function pdf(file: File, onStatus: (s: string) => void): Promise<Extracted
   const joined = out.join('\n\n');
   if (joined.trim().length < 20) throw new Error(`${file.name} looks scanned and OCR found no readable text.`);
   const skipped = doc.numPages > ocrPages ? ` Scanned PDF: only the first ${ocrPages} of ${doc.numPages} pages were read.` : '';
-  return { text: joined, via: 'pdf-ocr', note: `OCR can misread characters; check the text.${skipped}` };
+  return { text: joined, via: 'pdf-ocr', note: `OCR can misread characters; check the text.${skipped}`, pageCount: doc.numPages };
 }
 
 // ---------------------------------------------------------------- OCR (Tesseract, bundled in the extension; English)

@@ -3,6 +3,7 @@ import { Check, CircleHelp, Globe, Link2, MoreHorizontal, Pencil, Play, Plus, Sq
 import { AnimatePresence, motion } from "motion/react";
 import * as React from "react";
 import { toast } from "sonner";
+import { page, restoreBasePage, track, trackFirstAction } from "@/lib/analytics";
 import { api } from "@/lib/api";
 import { usePigeon } from "@/lib/store";
 import type { Job, Profile } from "@/lib/types";
@@ -36,23 +37,28 @@ function AccountName({ p }: { p: Profile }) {
   const [val, setVal] = React.useState(p.name);
   const save = async () => {
     const name = val.trim();
-    if (!name || name === p.name) return setEditing(false);
-    if (await act(() => api("PATCH", `/profiles/${p.id}`, { name }), "Renamed")) setEditing(false);
+    if (!name || name === p.name) {
+      track("account_rename_cancelled", { profile_id: p.id });
+      return setEditing(false);
+    }
+    const ok = await act(() => api("PATCH", `/profiles/${p.id}`, { name }), "Renamed");
+    track("account_renamed", { profile_id: p.id, ok, name_len: name.length });
+    if (ok) setEditing(false);
   };
   if (editing) {
     return (
       <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); void save(); }}>
         <Input id={`rename_${p.id}`} autoFocus maxLength={80} value={val} aria-label={`New name for ${p.name}`} className="max-w-64"
-          onChange={(e) => setVal(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setEditing(false); } }} />
+          onChange={(e) => setVal(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); track("account_rename_cancelled", { profile_id: p.id }); setEditing(false); } }} />
         <Button type="submit" size="sm" variant="primary">Save</Button>
-        <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={() => { track("account_rename_cancelled", { profile_id: p.id }); setEditing(false); }}>Cancel</Button>
       </form>
     );
   }
   return (
     <div className="flex min-w-0 items-center gap-0.5">
       <span className="truncate font-medium">{p.name}</span>
-      {p.access === "edit" && <IconButton icon={Pencil} size="sm" label={`Rename ${p.name}`} onClick={() => { setVal(p.name); setEditing(true); }} className="shrink-0 text-mute" />}
+      {p.access === "edit" && <IconButton icon={Pencil} size="sm" label={`Rename ${p.name}`} onClick={() => { track("account_rename_started", { profile_id: p.id }); setVal(p.name); setEditing(true); }} className="shrink-0 text-mute" />}
     </div>
   );
 }
@@ -64,6 +70,10 @@ function ProxyDialog({ p, onClose }: { p: Profile; onClose: () => void }) {
   const [loaded, setLoaded] = React.useState(!p.proxy);
   const [err, setErr] = React.useState("");
   React.useEffect(() => {
+    page("/dashboard/accounts/proxy", { profile_id: p.id });
+    return () => restoreBasePage();
+  }, [p.id]);
+  React.useEffect(() => {
     if (!p.proxy) return;
     api<{ proxy: string; name: string }>("GET", `/profiles/${p.id}/proxy`)
       .then((r) => { setPx({ ...emptyProxy(), ...(parseProxyUrl(r.proxy || "") ?? {}), name: r.name || "" }); setLoaded(true); })
@@ -73,11 +83,16 @@ function ProxyDialog({ p, onClose }: { p: Profile; onClose: () => void }) {
     if (!px.host.trim()) return setErr("Enter the proxy's host.");
     const problem = proxyProblem(px);
     if (problem) return setErr(problem);
-    if (await act(() => api("PATCH", `/profiles/${p.id}`, { proxy: proxyUrl(px), proxy_name: px.name.trim() }), "Proxy saved")) onClose();
+    const t0 = performance.now();
+    const ok = await act(() => api("PATCH", `/profiles/${p.id}`, { proxy: proxyUrl(px), proxy_name: px.name.trim() }), "Proxy saved");
+    track("account_proxy_saved", { profile_id: p.id, has_proxy: true, proxy_scheme: px.type, ok, duration_ms: Math.round(performance.now() - t0) });
+    if (ok) onClose();
   };
   const remove = async () => {
     if (!(await confirm({ title: `Remove the proxy from ${p.name}?`, body: "The account will use your own IP until you add one again.", action: "Remove proxy", danger: true }))) return;
-    if (await act(() => api("PATCH", `/profiles/${p.id}`, { proxy: "" }), "Proxy removed")) onClose();
+    const ok = await act(() => api("PATCH", `/profiles/${p.id}`, { proxy: "" }), "Proxy removed");
+    track("account_proxy_removed", { profile_id: p.id, has_proxy: false, ok });
+    if (ok) onClose();
   };
   return (
     <Modal open onOpenChange={(o) => !o && onClose()} title={p.proxy ? `Proxy for ${p.name}` : `Add a proxy to ${p.name}`}
@@ -108,38 +123,69 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
   // An action stays "in progress" from the click until the app reports the new state (the list refreshes every 3 s),
   // so a click never looks like it did nothing. It also ends if the request fails, or after a minute at most.
   const [pending, setPending] = React.useState<null | "open" | "close" | "start" | "stop">(null);
+  const pendingStart = React.useRef<number>(0);
   const pgState = pg?.state ?? null;
   React.useEffect(() => {
     if (!pending) return;
+    const failedOpen = pending === "open" && j && !j.alive && !p.running_here;
     const done = (pending === "open" && (p.running_here || (j && !j.alive))) || (pending === "close" && !p.running_here)
       || (pending === "start" && pgState && pgState !== "idle") || (pending === "stop" && (!pgState || pgState === "idle"));
-    if (done) { setPending(null); return; }
+    if (done) {
+      const duration_ms = Math.max(0, Math.round(performance.now() - pendingStart.current));
+      const evMap = {
+        open: "account_browser_opened",
+        close: "account_browser_closed",
+        start: "account_agent_started",
+        stop: "account_agent_stopped",
+      } as const;
+      track(evMap[pending], { profile_id: p.id, ok: !failedOpen, duration_ms });
+      setPending(null);
+      return;
+    }
     const t = setTimeout(() => setPending(null), 60000);
     return () => clearTimeout(t);
-  }, [pending, p.running_here, j, pgState]);
+  }, [pending, p.id, p.running_here, j, pgState]);
   const remove = async () => {
-    if (await confirm({ title: `Delete ${p.name}?`, body: "Its browser, cookies and agent data are deleted for the whole team. This can't be undone.", action: "Delete account", danger: true }))
-      act(() => api("DELETE", `/profiles/${p.id}`), `Deleted ${p.name}`);
+    track("account_delete_clicked", { profile_id: p.id, source: "row_menu" });
+    if (await confirm({ title: `Delete ${p.name}?`, body: "Its browser, cookies and agent data are deleted for the whole team. This can't be undone.", action: "Delete account", danger: true })) {
+      const ok = await act(() => api("DELETE", `/profiles/${p.id}`), `Deleted ${p.name}`);
+      track("account_deleted", { profile_id: p.id, ok, source: "row_menu" });
+    }
   };
   const go = async (kind: NonNullable<typeof pending>, fn: () => Promise<unknown>) => {
+    pendingStart.current = performance.now();
     setPending(kind);
     if (!(await act(fn))) setPending(null);
   };
   const start = async () => {
+    trackFirstAction("account_run_clicked");
+    track("account_run_clicked", { profile_id: p.id, mode });
     if (mode !== "find" && !(await confirm({ title: `Start sending from ${p.name}?`, body: modePlan(mode, pg), action: "Start agent" }))) return;
     go("start", () => api("POST", `/profiles/${p.id}/pigeon`, { action: "start", mode }));
   };
   // The window opens before the request, inside the click, so popup blockers allow it; it is pointed at the viewer once the runner answers.
   const cloud = () => {
+    track("account_cloud_run_clicked", { profile_id: p.id });
     const w = window.open("", "_blank");
     act(async () => {
-      try { const r = await api<{ id: string; view: string }>("POST", `/profiles/${p.id}/cloud`, {}); if (w) w.location.href = r.view; else window.open(r.view, "_blank"); }
-      catch (e) { w?.close(); throw e; }
+      try {
+        const r = await api<{ id: string; view: string }>("POST", `/profiles/${p.id}/cloud`, {});
+        track("account_cloud_run_started", { profile_id: p.id, ok: true });
+        if (w) w.location.href = r.view; else window.open(r.view, "_blank");
+      }
+      catch (e) {
+        track("account_cloud_run_started", { profile_id: p.id, ok: false });
+        w?.close();
+        throw e;
+      }
     });
   };
   const unlock = async () => {
-    if (await confirm({ title: `Force unlock ${p.name}?`, body: `${p.running?.by ?? "Someone"} has it open. Changes they haven't saved yet will be rejected when they close it.`, action: "Force unlock", danger: true }))
-      act(() => api("POST", `/profiles/${p.id}/unlock`));
+    track("account_force_unlock_clicked", { profile_id: p.id });
+    if (await confirm({ title: `Force unlock ${p.name}?`, body: `${p.running?.by ?? "Someone"} has it open. Changes they haven't saved yet will be rejected when they close it.`, action: "Force unlock", danger: true })) {
+      const ok = await act(() => api("POST", `/profiles/${p.id}/unlock`));
+      track("account_force_unlocked", { profile_id: p.id, ok });
+    }
   };
 
   const r = redditStatus(p);
@@ -163,7 +209,7 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
               <span className="truncate">{p.running_here ? "Open" : st.tone === "bad" ? "Couldn't open" : `In use by ${p.running?.by}`}</span>
             </span>
           )}
-          {tagsShown.map((t) => <button key={t} type="button" title={`Show accounts tagged ${t}`} onClick={() => onTag?.(t)} className="shrink-0 rounded-full"><Pill className="h-5 px-2 hover:bg-line">{t}</Pill></button>)}
+          {tagsShown.map((t) => <button key={t} type="button" title={`Show accounts tagged ${t}`} onClick={() => { track("account_tag_clicked", { profile_id: p.id }); onTag?.(t); }} className="shrink-0 rounded-full"><Pill className="h-5 px-2 hover:bg-line">{t}</Pill></button>)}
           {p.tags.length > tagsShown.length && <span className="shrink-0 text-xs text-mute" title={p.tags.slice(tagsShown.length).join(", ")}>+{p.tags.length - tagsShown.length}</span>}
         </div>
       </div>
@@ -172,12 +218,16 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
         {r.state === "disconnected" && !p.running ? (
           <Button size="sm" data-reddit="disconnected" disabled={!!pending} loading={pending === "open"}
             title={p.running_here ? "Sign in to Reddit in the open browser window" : "Open this account's browser on Reddit's sign-in page"}
-            onClick={() => p.running_here ? toast("Sign in to Reddit in the open browser window. It shows as connected once you close it.")
-              : go("open", () => api("POST", `/profiles/${p.id}/run`, { open: "reddit_login" }))}>
+            onClick={() => {
+              trackFirstAction("account_connect_reddit");
+              track("account_connect_reddit_clicked", { profile_id: p.id, already_open: p.running_here });
+              if (p.running_here) toast("Sign in to Reddit in the open browser window. It shows as connected once you close it.");
+              else go("open", () => api("POST", `/profiles/${p.id}/run`, { open: "reddit_login" }));
+            }}>
             {pending === "open" ? "Opening…" : <><Link2 aria-hidden /> {p.running_here ? "Sign in to Reddit" : "Connect Reddit"}</>}
           </Button>
         ) : (
-        <span data-reddit={r.state} title={r.title}
+        <span data-reddit={r.state} title={r.title} data-ph-mask={r.state === "connected" ? "" : undefined}
           className={cn("inline-flex h-6 max-w-full items-center gap-1 truncate rounded-full px-2 text-xs font-medium",
             r.state === "connected" ? "bg-ok-bg text-ok" : r.state === "disconnected" ? "bg-bad-bg text-bad" : "border border-line text-mute")}>
           <span data-icon={r.state === "connected" ? "tick" : r.state === "disconnected" ? "cross" : "unknown"} className="grid shrink-0 place-items-center" aria-hidden>
@@ -189,7 +239,7 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
       </div>
       {/* proxy */}
       <div role="cell" className="ml-2 mt-2 inline-flex md:ml-0 md:mt-0">
-        <button type="button" data-proxy={p.proxy ? "set" : "none"} onClick={() => setProxyOpen(true)} disabled={p.access !== "edit"}
+        <button type="button" data-proxy={p.proxy ? "set" : "none"} onClick={() => { track("account_proxy_dialog_opened", { profile_id: p.id, has_proxy: !!p.proxy }); setProxyOpen(true); }} disabled={p.access !== "edit"}
           title={p.proxy ? "Edit this account's proxy" : "No proxy: this account uses your own IP. Add one."}
           className={cn("inline-flex h-6 max-w-full items-center gap-1 truncate rounded-full border px-2 text-xs font-medium transition-colors disabled:pointer-events-none",
             p.proxy ? "border-line text-ink2 hover:bg-hover" : "border-dashed border-warn/60 text-warn hover:bg-warn-bg")}>
@@ -200,26 +250,26 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
       {/* actions */}
       <div role="cell" className="mt-2 flex flex-wrap items-center gap-1.5 md:mt-0 md:justify-end">
         {!p.running_here ? (
-          <Button size="sm" variant="primary" disabled={busy && pending !== "open"} loading={pending === "open"} onClick={() => go("open", () => api("POST", `/profiles/${p.id}/run`))}>{pending === "open" ? "Opening…" : <><Play className="fill-current" aria-hidden /> Open browser</>}</Button>
+          <Button size="sm" variant="primary" disabled={busy && pending !== "open"} loading={pending === "open"} onClick={() => { trackFirstAction("account_open"); track("account_open_clicked", { profile_id: p.id, has_proxy: !!p.proxy }); go("open", () => api("POST", `/profiles/${p.id}/run`)); }}>{pending === "open" ? "Opening…" : <><Play className="fill-current" aria-hidden /> Open browser</>}</Button>
         ) : (
           <>
             {pg && (pg.state !== "idle"
-              ? <Button size="sm" loading={pending === "stop" || pg.state === "stopping"} onClick={() => go("stop", () => api("POST", `/profiles/${p.id}/pigeon`, { action: "stop" }))}>{pending === "stop" || pg.state === "stopping" ? "Stopping…" : "Stop agent"}</Button>
+              ? <Button size="sm" loading={pending === "stop" || pg.state === "stopping"} onClick={() => { track("account_stop_clicked", { profile_id: p.id }); go("stop", () => api("POST", `/profiles/${p.id}/pigeon`, { action: "stop" })); }}>{pending === "stop" || pg.state === "stopping" ? "Stopping…" : "Stop agent"}</Button>
               : <>
-                  <Select aria-label="What should the agent do?" title={modePlan(mode, pg)} value={mode} onChange={(e) => setMode(e.target.value)} className="w-36">
+                  <Select aria-label="What should the agent do?" title={modePlan(mode, pg)} value={mode} onChange={(e) => { track("account_agent_mode_changed", { profile_id: p.id, mode: e.target.value }); setMode(e.target.value); }} className="w-36">
                     {MODES.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
                   </Select>
                   <Button size="sm" variant="primary" loading={pending === "start"} onClick={start}>{pending === "start" ? "Starting…" : "Start agent"}</Button>
                   <p className="w-full text-xs text-mute md:order-last md:text-right">{modePlan(mode, pg)}</p>
                 </>)}
-            {pg && <Button size="sm" onClick={onPigeon}>Agent controls</Button>}
-            <Button size="sm" loading={pending === "close"} onClick={() => go("close", () => api("POST", `/profiles/${p.id}/stop`))} title="Closes the browser and saves its cookies to the team">{pending === "close" ? "Closing…" : <><Square className="fill-current" aria-hidden /> Close &amp; save</>}</Button>
+            {pg && <Button size="sm" onClick={() => { track("account_controls_clicked", { profile_id: p.id }); onPigeon(); }}>Agent controls</Button>}
+            <Button size="sm" loading={pending === "close"} onClick={() => { track("account_close_clicked", { profile_id: p.id }); go("close", () => api("POST", `/profiles/${p.id}/stop`)); }} title="Closes the browser and saves its cookies to the team">{pending === "close" ? "Closing…" : <><Square className="fill-current" aria-hidden /> Close &amp; save</>}</Button>
           </>
         )}
         <Menu>
           <MenuTrigger asChild><IconButton icon={MoreHorizontal} size="sm" label={`More for ${p.name}`} /></MenuTrigger>
           <MenuContent>
-            {p.access === "edit" && <><MenuItem onSelect={onEdit}>Edit</MenuItem><MenuItem onSelect={onShare}>Share</MenuItem></>}
+            {p.access === "edit" && <><MenuItem onSelect={() => { track("account_menu_edit_clicked", { profile_id: p.id }); onEdit(); }}>Edit</MenuItem><MenuItem onSelect={() => { track("account_menu_share_clicked", { profile_id: p.id }); onShare(); }}>Share</MenuItem></>}
             {p.access === "edit" && <><MenuSeparator /><MenuItem danger disabled={busy} onSelect={remove}>Delete account</MenuItem></>}
             {hasRunners && <MenuItem disabled={busy} onSelect={cloud}>Run on a cloud runner</MenuItem>}
             {p.running && canAdmin && !p.running_here && (
@@ -234,13 +284,13 @@ export function AccountRow({ p, mode, setMode, onPigeon, onEdit, onShare, hasRun
           {st.err && <div role="alert" className="rounded-md bg-bad-bg px-2.5 py-1.5 text-xs text-bad">{friendlyError(st.err)}</div>}
           {j && j.log.length > 0 && (
             <div className="mt-1">
-              <button onClick={() => setRaw(!raw)} className="text-xs text-mute hover:text-ink">{raw ? "Hide details" : "Details"}</button>
+              <button onClick={() => { track("account_log_details_toggled", { profile_id: p.id, expanded: !raw }); setRaw(!raw); }} className="text-xs text-mute hover:text-ink">{raw ? "Hide details" : "Details"}</button>
               {raw && <pre className="mt-1 max-w-xl whitespace-pre-wrap font-mono text-xs text-mute">{j.log.join("\n")}</pre>}
             </div>
           )}
         </div>
       )}
-      {proxyOpen && <ProxyDialog p={p} onClose={() => setProxyOpen(false)} />}
+      {proxyOpen && <ProxyDialog p={p} onClose={() => { track("account_proxy_dialog_closed", { profile_id: p.id }); setProxyOpen(false); }} />}
     </motion.div>
   );
 }

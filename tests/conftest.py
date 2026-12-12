@@ -10,6 +10,9 @@ from pathlib import Path
 import pytest
 import uvicorn
 
+# The app ships with Pigeon's PostHog key built in. Tests, and every process they start, must never report to it.
+os.environ.setdefault("POSTHOG_KEY", "")
+
 from pigeon.client import Client
 from pigeon.server import create_app
 
