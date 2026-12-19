@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { hasModel } from '../../../lib/llm-core';
 import { setupSteps } from '../../../lib/panel';
 import { dmBlock, dmCap, startSummary } from '../../../lib/safety';
 import { DEFAULT_SETTINGS, EMPTY_AGENT, EMPTY_WARMUP } from '../../../lib/storage';
@@ -42,7 +43,7 @@ export default function RunTab({ goto }: { goto: (t: string) => void }) {
   const steps = setupSteps({ ...DEFAULT_SETTINGS, ...settings }, product, subs, onboarded || !!settings.myUsername);
   // Start only needs key, product and subreddits; the safety step is advice, not a blocker.
   const blocker = steps.slice(0, 3).find((x) => !x.done);
-  const needs = mode === 'warmup' ? (!settings.deepseekKey ? steps[0] : !warmup.plan ? { id: 'plan', label: 'Build your warm-up plan' } : null) : mode === 'dm' ? null : blocker ?? null;
+  const needs = mode === 'warmup' ? (!hasModel(settings) ? steps[0] : !warmup.plan ? { id: 'plan', label: 'Build your warm-up plan' } : null) : mode === 'dm' ? null : blocker ?? null;
   const fixTab = (id: string) => (id === 'key' ? 'settings' : id === 'plan' ? 'warmup' : 'setup');
 
   const start = async () => {

@@ -19,3 +19,8 @@ pigeon/web_ui/
 /browse_*.py
 /continue_*.py
 /launch_*.py
+pigeon/ext_assets/
+
+# local secrets (the built-in model key): never committed
+.env.local
+*.env.local

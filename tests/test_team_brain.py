@@ -469,6 +469,7 @@ def test_cli_team_commands(team, capsys, tmp_path):
 
 
 # ------------------------------------------------------------------ real browser (mock Reddit)
+@pytest.mark.slow
 @needs_browser
 def test_new_account_inherits_team_setup_registers_itself_and_queues_leads(page, tmp_path, fast, team):
     owner, _, tid, a, b, _ = team
@@ -488,6 +489,7 @@ def test_new_account_inherits_team_setup_registers_itself_and_queues_leads(page,
     assert owner.pigeon_events(tid, kind="upvote")  # upvotes went through the team claim too
 
 
+@pytest.mark.slow
 @needs_browser
 def test_subreddit_cap_parks_only_that_subreddits_leads(page, tmp_path, fast, team):
     owner, _, tid, a, b, _ = team
@@ -522,6 +524,7 @@ def test_reply_detection_against_a_real_chat_page_and_inbox(page, tmp_path, team
     assert {e["target"] for e in owner.pigeon_events(tid, kind="reply")} == {"alice", "carol", "dave"}
 
 
+@pytest.mark.slow
 @needs_browser
 def test_agent_submits_a_post_and_the_team_records_it(page, tmp_path, team):
     from pigeon.agent.bridge import Bridge

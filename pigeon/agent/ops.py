@@ -126,6 +126,13 @@ def subs_edit(c: Ctx, a: dict) -> dict:
             s["enabled"] = True
         if s["name"].lower() in off:
             s["enabled"] = False
+    for name, level in (a.get("risk") or {}).items():  # how strict the sub is about promotion: a post never goes to a 'high' one on its own
+        if level not in ("low", "medium", "high"):
+            raise RuntimeError(f"risk for r/{name} must be low, medium or high")
+        sub = next((s for s in c.st.subreddits if s["name"].lower() == re.sub(r"^/?r/", "", name, flags=re.I).lower()), None)
+        if not sub:
+            raise RuntimeError(f"r/{name} isn't one of this account's subreddits (add it first)")
+        sub["rules_risk"] = level
     rows = [f"  {'on ' if s['enabled'] else 'off'} r/{s['name']:24} score {s['score']:>3}  rules:{s['rules_risk']:6} {s['reason'][:60]}"
             for s in c.st.subreddits]
     return {"subreddits": c.st.subreddits, "out": "\n".join(rows) or "no subreddits: run `pigeon agent setup`"}
@@ -431,7 +438,10 @@ def idea_add(c: Ctx, a: dict) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_]{2,21}", sub) or not title:
         raise RuntimeError("an idea needs a subreddit name and a title")
     iid = a.get("id") or f"c{int(time.time())}{len(c.st.post_ideas)}"
-    c.st.post_ideas.insert(0, dict(id=iid, subreddit=sub, title=title, body=body, angle=a.get("angle") or "written by Claude"))
+    c.st.post_ideas[:] = [i for i in c.st.post_ideas  # a new post for this sub replaces one the playbook refused there
+                          if not (i.get("written_by") == "claude-rejected" and i["subreddit"].lower() == sub.lower())]
+    c.st.post_ideas.insert(0, dict(id=iid, subreddit=sub, title=title, body=body, angle=a.get("angle") or "written by Claude",
+                                   written_by="claude"))  # what the campaign session posts when today allows one
     return {"id": iid, "out": f"post idea {iid} saved for r/{sub}"}
 
 
@@ -535,6 +545,89 @@ def team_publish(c: Ctx, _a: dict) -> dict:
     return {"version": new, "out": f"published as team setup v{new}"}
 
 
+def campaign_show(c: Ctx, _a: dict) -> dict:
+    """Where the campaign is (day, phase, today's quota and what's done) and what Claude has to write next for it."""
+    from . import campaign
+    plan = campaign.today(c.st)
+    words = campaign.needs_words(c.st, plan)
+    return {"campaign": plan, "to_write": words, "schedule": campaign.schedule_of(c.st),
+            "custom_schedule": bool(c.st.campaign.get("schedule")), "out": campaign.describe(plan, words)}
+
+
+def campaign_set(c: Ctx, a: dict) -> dict:
+    """Change the campaign: schedule=[phases] (your own, e.g. from an SOP), reset_schedule=True (back to the default),
+    restart=True (day 1 again: a new account, or a long break), day=N (put it on day N, for an account that's already warm),
+    cadence='light'|'steady'|'active' (how many upvotes and comments, and a random daily session time the Pigeon app starts by itself;
+    'off' to stop), country='US' or timezone='America/New_York' (whose waking hours; else what the account's browser last showed),
+    forget_today=True (today's browsing, upvotes and joins count from zero again, so another full session runs today; DMs, comments
+    and posts sent today still count: the sending limits never reset early)."""
+    from . import cadence, campaign
+    if a.get("schedule") is not None:
+        c.st.campaign["schedule"] = campaign.clean_schedule(a["schedule"])
+    if a.get("reset_schedule"):
+        c.st.campaign.pop("schedule", None)
+    if a.get("restart"):
+        campaign.restart(c.st)
+    if a.get("day"):
+        c.st.campaign["start"] = time.time() - (max(1, int(a["day"])) - 1) * campaign.DAY
+    if a.get("country") or a.get("timezone"):
+        c.st.rezone(timezone=cadence.zone_for(a.get("country", ""), a.get("timezone", "")))
+    name = a.get("cadence")
+    if name == "off":
+        c.st.rezone(cadence=None)
+    elif name:
+        if name not in cadence.CADENCES:
+            raise ValueError(f"cadence must be one of {', '.join(cadence.CADENCES)}, or off")
+        if not cadence.zone_name(c.st.campaign):
+            raise ValueError("which country is this account in? Pass country='US' (or timezone=...) with the cadence")
+        if name != c.st.campaign.get("cadence"):
+            c.st.rezone(cadence=name, seed=c.st.campaign.get("seed") or cadence.new_seed(),
+                        cadence_since=c.st.campaign.get("cadence_since") if c.st.campaign.get("cadence") else time.time())
+    if a.get("phase_share") is not None:  # the part of today's quota this browser session may do: {date, share} (share 1 = all)
+        ps = a["phase_share"] or {}
+        share = min(1.0, max(0.0, float(ps.get("share", 1))))
+        c.st.campaign["phase_share"] = {"date": str(ps.get("date", "")), "share": share}
+    if a.get("forget_today"):
+        d = c.st.get_daily()
+        for k in ("browse_sec", "upvotes", "joins"):
+            d.pop(k, None)
+    return campaign_show(c, {})
+
+
+def reply_later(c: Ctx, a: dict) -> dict:
+    """A reply Claude wrote, for the campaign session to send: kind='engagement' (id = the engagement: a reply under their comment)
+    or kind='dm' (id = username: an answer in the DM conversation they replied to)."""
+    text = (a.get("text") or "").strip()
+    if not text:
+        raise RuntimeError("the reply is empty")
+    if a.get("kind") == "engagement":
+        e = next((x for x in c.st.engagements if x["id"] == a.get("id")), None)
+        if not e or e["status"] != "new":
+            raise RuntimeError("no unanswered engagement with that id (see engagements)")
+        e["reply_draft"] = text
+        return {"out": f"reply to u/{e['author']} saved: the next session posts it"}
+    if a.get("kind") == "dm":
+        l = _lead(c, a.get("id") or "")
+        if l["status"] != "replied":
+            raise RuntimeError("only someone who replied to us can be answered (they haven't, or we already did)")
+        l["reply_draft"] = text
+        return {"out": f"reply to u/{l['username']} saved: the next session sends it"}
+    raise RuntimeError("kind must be 'engagement' or 'dm'")
+
+
+def community_status(c: Ctx, _a: dict) -> dict:
+    """Every sub in this account's client playbook with its mode now (off | normal | promo), why not promo, used and left, and the
+    next comment and posting windows."""
+    from .. import communities
+    st = communities.status(c.st)
+    if st is None:
+        raise RuntimeError("no client playbook matches this account's product (see communities)")
+    lines = [f"{s['sub']:<24} {s.get('tier', '?')} {s['mode']:<6} " + (
+        f"comments left today {s['left']['comments_today']}, posts left {s['left']['posts']}, mentions left this week {s['left']['promo_this_week']}"
+        + ("" if s["comment_open"] else f"; comments reopen {s['next_comment_window']}") if s.get("left") else "") for s in st["subreddits"]]
+    return {**st, "out": f"{st['client']}:\n" + "\n".join(lines)}
+
+
 def status(c: Ctx, _a: dict) -> dict:
     d = c.st.get_daily()
     by: dict[str, int] = {}
@@ -544,9 +637,10 @@ def status(c: Ctx, _a: dict) -> dict:
     cap = governor.effective_cap(c.st.settings)
     paused = d["paused_until"] if d["paused_until"] > time.time() else 0
     when = lambda t: time.strftime("%m-%d %H:%M", time.localtime(t))
+    from . import cadence
     out = [f"product: {(c.st.product or {}).get('name', '(not set up)')}   stats: {c.st.stats}",
            f"today: {d['count']}/{cap} DMs   active hours {c.st.settings['active_start']}-{c.st.settings['active_end']} "
-           f"({'now' if governor.in_active_hours(c.st.settings) else 'closed'})   paused until: {when(paused) if paused else '-'}",
+           f"({'now' if governor.in_active_hours(c.st.settings, cadence.wall(c.st.campaign)) else 'closed'})   paused until: {when(paused) if paused else '-'}",
            f"leads: {by or 'none'}"]
     out += [f"  {time.strftime('%H:%M:%S', time.localtime(e['t']))} {e['level']:5} {e['msg']}" for e in c.st.logs[-8:]]
     return {"stats": c.st.stats, "leads": by, "daily": d, "cap": cap, "out": "\n".join(out)}
@@ -561,9 +655,11 @@ STATE_OPS: dict[str, Callable[[Ctx, dict], dict]] = {
     "leads_export": leads_export, "opps_list": opps_list, "opp_skip": opp_skip, "opp_edit": opp_edit, "opp_add": opp_add, "idea_add": idea_add, "engagements_list": engagements_list, "engagement_skip": engagement_skip, "engagement_to_lead": engagement_to_lead, "leads_add": leads_add, "ideas_generate": ideas_generate,
     "ideas_list": ideas_list, "idea_posted": idea_posted, "posts_list": posts_list, "brain_backfill": brain_backfill,
     "team_show": team_show, "team_pull": team_pull, "team_publish": team_publish,
+    "campaign_show": campaign_show, "campaign_set": campaign_set, "reply_later": reply_later, "community_status": community_status,
 }
 # jobs that need a browser page; the Agent runs them
-BROWSER_OPS = ("run", "setup", "discover", "send", "post", "replies", "reply", "reply_comment", "read_chat", "scan", "submit", "doctor")
+BROWSER_OPS = ("run", "campaign", "calendar", "setup", "discover", "send", "post", "replies", "reply", "reply_comment", "read_chat", "scan", "submit", "doctor",
+               "sub_facts")
 
 
 def run_state_op(c: Ctx, name: str, args: dict | None = None) -> dict:
@@ -578,6 +674,15 @@ def run_browser_op(agent, name: str, args: dict | None = None) -> dict:
     if name == "run":
         agent.run(a.get("mode", "find"), a.get("minutes"))
         return {"out": "session finished"}
+    if name == "campaign":
+        from . import campaign
+        plan = agent.campaign(a.get("minutes"))
+        return {"campaign": plan, "out": campaign.describe(plan, campaign.needs_words(agent.st, plan))}
+    if name == "calendar":  # NestCRM's published items for this account, in one session (agent/calendar_run.py)
+        from . import calendar_run
+        res = calendar_run.deliver(agent, list(a.get("items") or []))
+        n = sum(r["status"] == "done" for r in res)
+        return {"results": res, "out": f"calendar: {n} of {len(res)} sent"}
     if name == "setup":
         agent.analyze(a["url"], a.get("extra", ""))
         if not a.get("no_discover"):
@@ -605,7 +710,7 @@ def run_browser_op(agent, name: str, args: dict | None = None) -> dict:
         agent.reply_dm(a["username"], a["text"])
         return {"out": f"replied to u/{a['username']}"}
     if name == "scan":
-        added = agent.scan_page(bool(a.get("no_score")) or c.st.settings.get("writer") == "claude", a.get("url"))
+        added = agent.scan_page(bool(a.get("no_score")) or agent.st.settings.get("writer") == "claude", a.get("url"))
         return {"added": added, "out": f"{added} added to the queue"}
     if name == "doctor":
         r = agent.doctor()
@@ -613,6 +718,20 @@ def run_browser_op(agent, name: str, args: dict | None = None) -> dict:
     if name == "submit":
         url = agent.submit_idea(a["id"], bool(a.get("force")))
         return {"url": url, "out": f"posted: {url}"}
+    if name == "sub_facts":
+        import random
+        from .. import communities
+        names = [re.sub(r"^/?r/", "", n.strip(), flags=re.I) for n in (a.get("names") or []) if n.strip()][:15]
+        if not names:
+            raise RuntimeError("sub_facts needs names: a list of subreddits")
+        facts = {}
+        for i, n in enumerate(names):
+            if i:
+                agent.b.wait(2 + 2 * random.random())  # one page at a time, like a person reading
+            facts[n] = communities.sub_facts(agent.b.reddit_json, n, a.get("tz") or "UTC")
+        line = lambda n, f: f"r/{n}: " + (f["error"] if f.get("error") else
+                                          f"{f['subscribers']} members, {len(f['rules'])} rules, {f['timing'].get('posts_per_day', 'few')} posts/day")
+        return {"facts": facts, "out": "\n".join(line(n, f) for n, f in facts.items())}
     raise KeyError(name)
 
 

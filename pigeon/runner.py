@@ -134,8 +134,9 @@ class Session:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             state = {"page": page}
             ctx.on("page", lambda p: state.update(page=p))
-            if ctx.pigeon_info.get("start_url"):
-                page.goto(ctx.pigeon_info["start_url"], wait_until="commit")
+            if ctx.pigeon_info.get("start_url"):  # front page first, then the start page: see reddit_only.open_start
+                from .reddit_only import open_start
+                open_start(page, ctx.pigeon_info["start_url"], log=self.log.append)
             self._mark_running()
             last = 0.0
             while not self.stop.is_set():

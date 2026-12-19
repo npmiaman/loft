@@ -1,5 +1,7 @@
 // The agent loop. Runs in the service worker and drives one dedicated Reddit window through the content script.
 import * as store from './storage';
+import { inLoft } from './loft';
+import { hasModel } from './llm-core';
 import { getContacted, getLead, getSettings, isKnown, listLeads, markContacted, patchLead, putLead } from './storage';
 import { WRITTEN_STATUS } from './safety';
 import { renderTemplate, scoreItems, writeDm, type ScoreItem, type ScoreResult } from './brain';
@@ -67,10 +69,19 @@ async function ensureTab(): Promise<number> {
       return tabId;
     } catch { tabId = null; }
   }
-  const w = await chrome.windows.create({ url: 'https://www.reddit.com/', type: 'normal', focused: false, width: 1280, height: 900 });
-  const first = w?.tabs?.[0]?.id;
-  if (first == null) throw new Error('Could not open the Pigeon Reddit window');
-  tabId = first;
+  if (await inLoft()) {
+    // Inside Loft a browser is one window with one tab (founder): work in that tab, where the person and their Pigeon panel are.
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const t = tab?.id != null ? tab : (await chrome.tabs.query({}))[0];
+    if (t?.id == null) throw new Error('No tab is open in this browser');
+    if (!/^https:\/\/([a-z0-9-]+\.)?reddit\.com\//.test(t.url ?? '')) await chrome.tabs.update(t.id, { url: 'https://www.reddit.com/' });
+    tabId = t.id;
+  } else {
+    const w = await chrome.windows.create({ url: 'https://www.reddit.com/', type: 'normal', focused: false, width: 1280, height: 900 });
+    const first = w?.tabs?.[0]?.id;
+    if (first == null) throw new Error('Could not open the Pigeon Reddit window');
+    tabId = first;
+  }
   await waitContent(tabId);
   return tabId;
 }
@@ -446,7 +457,7 @@ async function runSession(mode: RunMode) {
     if (!product) throw new Error('Set up your product first (Setup tab).');
     if (!subs.some((x) => x.enabled)) throw new Error('No subreddits enabled. Find subreddits in the Setup tab.');
   }
-  if ((mode === 'dm' && s.dmMode === 'ai' && !product) || !s.deepseekKey) {
+  if ((mode === 'dm' && s.dmMode === 'ai' && !product) || !hasModel(s)) {
     if (mode !== 'dm' || s.dmMode === 'ai') throw new Error('Add your DeepSeek key in Settings.');
   }
   if (s.warmup && !s.warmupStart) await store.set('settings', { ...s, warmupStart: Date.now() });

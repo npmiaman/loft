@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { hasModel } from '../../../lib/llm-core';
 import { buildProfile, discoverSubreddits, scrapeSite } from '../../../lib/brain';
-import { inLoft, LOFT_SITE_MESSAGE } from '../../../lib/loft';
+import { inLoft } from '../../../lib/loft';
 import { DEFAULT_SETTINGS } from '../../../lib/storage';
 import { useStore } from '../../../lib/useStore';
 import type { Product, Subreddit } from '../../../lib/types';
@@ -22,13 +23,28 @@ export default function SetupTab() {
   const [err, setErr] = useState<Msg>(null);
   const [done, setDone] = useState<Msg>(null);
   const [manual, setManual] = useState('');
+  // Inside Loft this browser is on the account's proxy, so it never visits your site: you describe the product here instead.
+  const [loft, setLoft] = useState(false);
+  useEffect(() => { inLoft().then(setLoft); }, []);
 
   const analyze = async () => {
     setErr(null);
     setDone(null);
     // check what we can before the browser's permission prompt, so it never fails after the user said yes
-    if (!settings.deepseekKey) return setErr({ at: 'product', text: 'Add your DeepSeek API key first (Settings, the gear icon). Pigeon needs it to read your site.' });
-    if (await inLoft()) return setErr({ at: 'product', text: LOFT_SITE_MESSAGE }); // before the permission prompt, so it never asks for nothing
+    if (!hasModel(settings)) return setErr({ at: 'product', text: 'Add your DeepSeek API key first (Settings, the gear icon). Pigeon needs it to read your site.' });
+    if (await inLoft()) { // from the description: the site would see the account's proxy, so it isn't read
+      if (extra.trim().length < 40) return setErr({ at: 'product', text: 'Describe your product in a few sentences first: what it does, who it is for, and what problem it solves.' });
+      try {
+        setBusy({ at: 'product', text: 'Working out your ideal customer from your description…' });
+        setProduct(await buildProfile(url.trim(), '', extra));
+        setDone({ at: 'product', text: 'Done. Check the profile below and edit anything that is off.' });
+      } catch (e) {
+        setErr({ at: 'product', text: (e as Error).message });
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
     let u: string;
     try {
       u = /^https?:\/\//.test(url) ? url : `https://${url}`;
@@ -56,7 +72,7 @@ export default function SetupTab() {
     if (!product) return;
     setErr(null);
     setDone(null);
-    if (!settings.deepseekKey) return setErr({ at: 'subs', text: 'Add your DeepSeek API key first (Settings, the gear icon).' });
+    if (!hasModel(settings)) return setErr({ at: 'subs', text: 'Add your DeepSeek API key first (Settings, the gear icon).' });
     try {
       setBusy({ at: 'subs', text: 'Looking for subreddits…' });
       const found = await discoverSubreddits(product, (t) => setBusy({ at: 'subs', text: t }));
@@ -93,11 +109,17 @@ export default function SetupTab() {
     <>
       <div className="card">
         <h3>1. Your product</h3>
-        <Field label="Website"><input type="text" placeholder="trypigeon.in" value={url} onChange={(e) => setUrl(e.target.value)} /></Field>
-        <Field label="Anything the site doesn't say" hint="Who you sell to, what makes you different. Optional, but it sharpens your ideal customer profile.">
-          <textarea value={extra} onChange={(e) => setExtra(e.target.value)} />
-        </Field>
-        <button className="btn pri" disabled={!url || !!busy} onClick={analyze}>{product ? 'Re-analyze' : 'Analyze my product'}</button>
+        <Field label={loft ? 'Website (optional)' : 'Website'}><input type="text" placeholder="trypigeon.in" value={url} onChange={(e) => setUrl(e.target.value)} /></Field>
+        {loft ? (
+          <Field label="Describe your product" hint="What it does, who it is for, the problem it solves. In this browser Pigeon doesn't open your site (it would see the account's proxy), so this is what it works from.">
+            <textarea value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="Pigeon finds people on Reddit who have the problem you solve, and helps you reach them…" />
+          </Field>
+        ) : (
+          <Field label="Anything the site doesn't say" hint="Who you sell to, what makes you different. Optional, but it sharpens your ideal customer profile.">
+            <textarea value={extra} onChange={(e) => setExtra(e.target.value)} />
+          </Field>
+        )}
+        <button className="btn pri" disabled={(loft ? !extra.trim() : !url) || !!busy} onClick={analyze}>{product ? 'Re-analyze' : 'Analyze my product'}</button>
         {status('product')}
       </div>
 

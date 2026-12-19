@@ -46,7 +46,7 @@ function resolvePigeon(dir) {
 const workspaceDir = () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir();
 const mode = () => lib.modeOf(k => cfg().get(k));
 const VERSION = require('./package.json').version;
-const uiState = running => ({ type: 'state', v: VERSION, running, mode: mode(), model: cfg().get('model') || '' });
+const uiState = running => ({ type: 'state', v: served.version, running, mode: mode(), model: cfg().get('model') || '' });
 
 // ---------------------------------------------------------------------------------------------------------------------
 class Store {
@@ -432,16 +432,21 @@ class Hub {
   broadcastState() { for (const b of this.bindings) b.webview.postMessage(uiState(!!b.chat?.running)); }
   titleChanged(chat) { for (const b of chat.views) b.retitle(); this.historyChanged(); }
 
+  reloadWebviews() { // the UI files changed: re-render every open Pigeon view; each one asks for its chat again when it loads
+    for (const b of this.bindings) { b.webview.options = this.webviewOptions(); b.webview.html = this.html(b.webview); }
+  }
+  mediaUri() { return served.media ? vscode.Uri.file(served.media) : vscode.Uri.joinPath(this.context.extensionUri, 'media'); }
   html(webview) {
     const nonce = crypto.randomBytes(16).toString('hex');
-    const u = f => webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', f));
+    const bust = crypto.createHash('sha1').update(served.sig || VERSION).digest('hex').slice(0, 10); // new files, new URLs: no stale cache
+    const u = f => webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri(), f)).with({ query: `v=${bust}` });
     return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data:; font-src ${webview.cspSource}; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="${u('main.css')}"></head>
 <body><div id="app"></div><script nonce="${nonce}" src="${u('tools.js')}"></script><script nonce="${nonce}" src="${u('compose.js')}"></script><script nonce="${nonce}" src="${u('main.js')}"></script></body></html>`;
   }
-  webviewOptions() { return { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] }; }
+  webviewOptions() { return { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media'), this.mediaUri()] }; }
 
   adoptPanel(panel, chat) {
     panel.iconPath = { light: vscode.Uri.joinPath(this.context.extensionUri, 'media', 'pigeon-light.svg'), dark: vscode.Uri.joinPath(this.context.extensionUri, 'media', 'pigeon-dark.svg') };
@@ -479,25 +484,38 @@ function normalize(c) {
 
 let hub;
 // A newer Pigeon installed next to this one only takes over after a window reload; say so with a one-click button.
-function watchForUpdates(context) {
-  const dir = path.dirname(context.extensionPath), mine = VERSION;
-  const newer = v => { const a = v.split('.').map(Number), b = mine.split('.').map(Number); for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0); return false; };
-  let shown = false;
-  const check = () => {
-    if (shown) return;
-    let found = '';
-    try { for (const f of fs.readdirSync(dir)) { const m = f.match(/^pigeon\.pigeon-vscode-(\d+\.\d+\.\d+)$/); if (m && newer(m[1]) && fs.existsSync(path.join(dir, f, 'package.json'))) found = m[1]; } } catch { return; }
-    if (!found) return;
-    shown = true;
-    vscode.window.showInformationMessage(`Pigeon ${found} is installed. Reload the window to use it.`, 'Reload').then(c => { if (c === 'Reload') vscode.commands.executeCommand('workbench.action.reloadWindow'); else shown = false; });
+// The panel's UI (webview files) is served from the newest installed copy and swapped in place when it changes: open panels re-render,
+// chats come back from disk, a running Claude keeps going. Background code (extension.js, lib.js) can't be swapped without restarting VS Code's
+// extension host, which would also restart other extensions (Claude Code among them), so for that one case it asks, once.
+let served = { version: VERSION, media: null };
+function liveUI(context, hub) {
+  const extDir = path.dirname(context.extensionPath);
+  const pick = () => {
+    const n = lib.newestCopy(extDir);
+    return n && lib.cmpVersion(n.version, VERSION) >= 0 ? { version: n.version, dir: n.dir } : { version: VERSION, dir: context.extensionPath };
   };
-  const t = setInterval(check, 5000);
+  let cur = pick(), sig = lib.filesSignature(path.join(cur.dir, 'media'), lib.UI_FILES), asked = '';
+  served = { version: cur.version, media: path.join(cur.dir, 'media'), sig };
+  const check = () => {
+    const next = pick(), nsig = lib.filesSignature(path.join(next.dir, 'media'), lib.UI_FILES);
+    if (next.dir !== cur.dir || nsig !== sig) {
+      cur = next; sig = nsig;
+      served = { version: next.version, media: path.join(next.dir, 'media'), sig };
+      hub.reloadWebviews();
+    }
+    if (lib.coreDiffers(context.extensionPath, cur.dir) && asked !== cur.dir + cur.version) {
+      asked = cur.dir + cur.version;
+      vscode.window.showInformationMessage(`Pigeon ${cur.version}: the panel already updated itself. Its background part changed too; reload the window when convenient to use it.`, 'Reload now')
+        .then(c => { if (c === 'Reload now') vscode.commands.executeCommand('workbench.action.reloadWindow'); });
+    }
+  };
+  const t = setInterval(check, 3000);
   context.subscriptions.push({ dispose: () => clearInterval(t) });
 }
 
 function activate(context) {
-  watchForUpdates(context);
   hub = new Hub(context);
+  liveUI(context, hub);
   hub.fleet.start();
   context.subscriptions.push({ dispose: () => hub.fleet.stop() });
   const recentOrNew = () => { const m = hub.store.list()[0]; return (m && hub.getChat(m.id)) || hub.newChat(); };
@@ -556,4 +574,4 @@ function deactivate() {
   if (!hub) return;
   for (const c of hub.chats.values()) { c.stop(); hub.store.save(c, true); }
 }
-module.exports = { activate, deactivate, Hub, Chat, Store, Binding, Fleet };
+module.exports = { activate, deactivate, Hub, Chat, Store, Binding, Fleet, liveUI, served: () => served };

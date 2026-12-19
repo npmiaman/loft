@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { hasModel } from '../../../lib/llm-core';
 import { compilePlan, MAX_SOP_CHARS, revisePlan } from '../../../lib/sop/compile';
 import { ACCEPT, extractFile } from '../../../lib/sop/extract';
 import { accountDay, CEILING, describeQuota, lastDay, planStatus, QUOTA_KEYS, startedAtForDay, localDate } from '../../../lib/sop/plan';
@@ -109,7 +110,7 @@ export default function WarmupTab({ goto }: { goto: (t: string) => void }) {
     if (!r.ok) setMsg(r.error ?? 'Could not start');
   };
   const pending = items.filter((i) => i.status === 'pending' || i.status === 'failed');
-  const missingKey = !settings.deepseekKey;
+  const missingKey = !hasModel(settings);
 
   return (
     <>

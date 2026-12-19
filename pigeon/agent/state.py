@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..client import HOME
 from ..logging_sop import DEFAULT_LOGGING_CONFIG, normalize_logging_config, should_log_action
+from . import cadence
 
 KEYFILE = HOME / "pigeon.json"
 STATE_NAME = "pigeon.json"
@@ -19,7 +20,7 @@ DEFAULT_SETTINGS = dict(
     model="deepseek-flash", my_username="", daily_dm_cap=40, warmup=True, warmup_start=0.0,
     active_start=9, active_end=21, min_gap_sec=60, max_gap_sec=180, pace=1.0, min_fit=70,
     session_minutes=30, upvotes=True, max_upvotes_per_session=10, dm_mode="ai", approve_ai_drafts=True,
-    ai_guidance="", writer="ai", comments_per_day=10, use_team_setup=True, auto_check_replies=True, posts_per_day=1,
+    ai_guidance="", writer="ai", comments_per_day=10, use_team_setup=True, auto_check_replies=True, posts_per_day=1, auto_close=True,
     logging_config=dict(DEFAULT_LOGGING_CONFIG),
 )
 DEFAULT_TEMPLATE = ("{Hey|Hi|Hello} {name}, saw your post in r/{subreddit} about {topic}. "
@@ -60,6 +61,8 @@ class State:
         self.post_ideas: list[dict] = d.get("post_ideas", [])
         self.engagements: list[dict] = d.get("engagements", [])  # what people did TO us: replies to our comments/posts, mentions
         self.posted: list[dict] = d.get("posted", [])  # posts the agent submitted
+        self.sub_log: list[dict] = d.get("sub_log", [])  # our comments/replies/posts per sub, and whether each named the product (communities.py)
+        self.campaign: dict = d.get("campaign") or {}  # {start, schedule (None = the default), karma}: see campaign.py
         self.template_undo: str | None = d.get("template_undo")  # the template before the last AI spin
         self.team_version: int = d.get("team_version", 0)  # the team setup version this account last pulled
         self.daily = d.get("daily") or dict(date=_today(), count=0, posts=0, next_dm_at=0.0, paused_until=0.0)
@@ -77,8 +80,8 @@ class State:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(dict(
             settings=self.settings, product=self.product, subreddits=self.subreddits, templates=self.templates,
-            leads=self.leads, opportunities=self.opportunities, engagements=self.engagements, post_ideas=self.post_ideas, posted=self.posted,
-            template_undo=self.template_undo, team_version=self.team_version, daily=self.daily, stats=self.stats,
+            leads=self.leads, opportunities=self.opportunities, engagements=self.engagements, post_ideas=self.post_ideas, posted=self.posted, sub_log=self.sub_log,
+            template_undo=self.template_undo, team_version=self.team_version, daily=self.daily, stats=self.stats, campaign=self.campaign,
             contacted=self.contacted, log=self.logs[-300:]), indent=1))
         tmp.replace(self.path)
 
@@ -109,9 +112,22 @@ class State:
         self.save()
 
     # ---- daily -------------------------------------------------------------------------------
+    def today(self) -> str:
+        """The account's date: its country's on a cadence, else this computer's."""
+        return cadence.date_of(self.campaign)
+
+    def rezone(self, **changes) -> None:
+        """Change what decides the account's date (cadence, time zone) without restarting today's counters."""
+        current = self.daily.get("date") == self.today()
+        self.campaign = {**self.campaign, **changes}
+        if current:
+            self.daily["date"] = self.today()
+        self.save()
+
     def get_daily(self) -> dict:
-        if self.daily.get("date") != _today():  # new day: counter resets, pauses and spacing carry over
-            self.daily = dict(date=_today(), count=0, posts=0, comments=0, next_dm_at=self.daily.get("next_dm_at", 0.0),
+        today = self.today()
+        if self.daily.get("date") != today:  # new day: counter resets, pauses and spacing carry over
+            self.daily = dict(date=today, count=0, posts=0, comments=0, next_dm_at=self.daily.get("next_dm_at", 0.0),
                               paused_until=self.daily.get("paused_until", 0.0))
             self.save()
         return self.daily

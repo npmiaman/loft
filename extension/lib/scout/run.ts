@@ -2,6 +2,7 @@
 // with anonymous reads, or the job goes to the scout backend (backend/server.ts) and the results are imported. Either way the output is the
 // same: leads (status "draft" once a DM is written) and comment drafts, all waiting for approval in Review.
 import * as store from '../storage';
+import { hasModel, modelKeyOf } from '../llm-core';
 import { DEFAULT_SCOUT_CFG, EMPTY_SCOUT, getContacted, getLead, getSettings, listLeads, putLead } from '../storage';
 import { fetchRules } from '../sop/compile';
 import type { Lead, Opportunity, PostIdea, ProblemMap, ScoutConfig, ScoutState } from '../types';
@@ -140,14 +141,14 @@ export async function startScout(deps: Deps = browserDeps): Promise<{ ok: boolea
   if (running) return { ok: false, error: 'The scout is already running.' };
   const s = await getSettings();
   const remote = s.scoutUrl.trim();
-  if (!remote && !s.deepseekKey) return { ok: false, error: 'Add your DeepSeek key in Settings, or set a scout backend address.' };
+  if (!remote && !hasModel(s)) return { ok: false, error: 'Add your DeepSeek key in Settings, or set a scout backend address.' };
   if (remote && !s.scoutToken) return { ok: false, error: 'Add the scout backend token in Settings.' };
   running = true;
   stopFlag = false;
   state = { ...EMPTY_STATE, running: true, phase: remote ? 'sending to the backend' : 'starting', startedAt: Date.now(), where: remote ? 'backend' : 'browser' };
   await store.set('scout', state);
   store.log('info', remote ? 'Scout started on the backend' : 'Scout started in the browser (signed out)');
-  void guarded(() => (remote ? runRemote(remote, s.scoutToken, s.deepseekKey) : runLocal(deps)));
+  void guarded(() => (remote ? runRemote(remote, s.scoutToken, modelKeyOf(s)) : runLocal(deps)));
   return { ok: true };
 }
 

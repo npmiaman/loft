@@ -47,7 +47,7 @@ def test_proxy_has_a_name_and_editing_the_name_keeps_the_address(app):
 def test_the_proxy_name_never_reaches_the_browser():
     opts = le.camoufox_options({"fingerprint": dict(FP), "proxy": {"server": "http://1.2.3.4:80", "username": "u", "password": "p", "name": "US home"},
                                 "canvas": "noise", "os": "windows"}, le.PROFILES / "x")
-    assert opts["proxy"] == {"server": "http://1.2.3.4:80", "username": "u", "password": "p", "bypass": ".deepseek.com"}  # model host goes direct
+    assert opts["proxy"] == {"server": "http://1.2.3.4:80", "username": "u", "password": "p", "bypass": ".deepseek.com,.openrouter.ai"}  # the model hosts go direct
     assert "US home" not in str(opts)
 
 

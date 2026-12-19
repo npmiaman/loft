@@ -19,6 +19,22 @@ class FakeBridge:
     def navigate(self, url, **k):
         self.nav.append(url)
 
+    def open_sub(self, name):
+        self.nav.append(f"https://www.reddit.com/r/{name}/")
+        return "search"
+
+    def back(self):
+        self.nav.append("back")
+        return "arrow"
+
+    def sort_feed(self, sort="rising"):
+        self.nav.append(f"sort:{sort}")
+        return True
+
+    def search(self, q, here=False):
+        self.nav.append(f"search:{q}")
+        return list(getattr(self, "results", []))
+
     def cmd(self, c, timeout=0):
         self.cmds.append(c)
         if c["cmd"] == "scanInbox":

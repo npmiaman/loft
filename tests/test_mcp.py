@@ -61,7 +61,14 @@ def backend(home, send=True, handler=None, governor=False):
 def test_profiles_hides_unlisted_fields_and_marks_live(session):
     _, _, _, home = session
     out = backend(home).profiles()
-    assert out == [{"id": 7, "name": "acct", "os": "mac", "running": True, "live": True}]
+    assert out == [{"id": 7, "name": "acct", "os": "mac", "running": True, "proxy_host": None, "live": True}]
+
+
+def test_profiles_show_the_proxy_host_but_never_its_credentials(session):
+    _, _, _, home = session
+    out = backend(home, handler=_profiles_handler("p.webshare.io:80")).profiles()
+    assert out[0]["proxy_host"] == "p.webshare.io" and "proxy" not in out[0]
+    assert "SECRET-PASS" not in str(out) and "siawaiso" not in str(out)
 
 
 def test_api_key_sent_and_app_down_is_explained(session):
@@ -147,7 +154,7 @@ def test_tool_list(session):
     names = lambda send: {t.name for t in asyncio.run(build_server(backend(home, send=send)).list_tools())}
     full, safe = names(True), names(False)
     assert {"profile_start", "agent_run", "agent_wait", "leads", "lead_approve", "send_lead", "post_comment"} <= full
-    assert full - safe == {"send_lead", "post_comment", "reply_dm", "reply_engagement", "submit_post"}
+    assert full - safe == {"send_lead", "post_comment", "reply_dm", "reply_engagement", "submit_post", "campaign_start"}
 
 
 def test_tools_take_their_real_arguments(session):
@@ -368,14 +375,17 @@ def test_leads_add_skips_people_we_already_have_and_ourselves(tmp_path):
     assert l["status"] == "queued" and not l.get("message") and len(l["specifics"]) == 8
 
 
-def _profiles_handler(host):
-    return lambda r: httpx.Response(200, json=[{"id": 7, "name": "acct", "os": "mac", "running": True, "proxy_host": host}])
+def _profiles_handler(server):
+    """What Loft's /v1/profiles really returns: the proxy itself (with its password), not a host field."""
+    px = {"server": f"http://{server}", "username": "siawaiso-715503", "password": "SECRET-PASS", "name": "resi"} if server else None
+    return lambda r: httpx.Response(200, json=[{"id": 7, "name": "acct", "os": "mac", "running": True, "proxy": px}])
 
 
 def test_proxy_check_connected_asks_keep_or_change(session):
     _, _, _, home = session
     out = backend(home, handler=_profiles_handler("gw.example:8000")).proxy_check(7)
-    assert out["proxy_configured"] and out["verdict"] == "connected"
+    assert out["proxy_configured"] and out["verdict"] == "connected" and out["proxy_host"] == "gw.example" and out["proxy_name"] == "resi"
+    assert "SECRET-PASS" not in str(out) and "715503" not in str(out)
     assert "Keep it, or change it" in out["ask_person"]
     assert "password" not in str(out).lower()
 

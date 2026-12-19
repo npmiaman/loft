@@ -1,4 +1,4 @@
-import { AbortError, clamp, frame, gauss, isAborted, lognormal, rand, safeHud, sleep, smoothScrollBy } from './human';
+import { AbortError, clamp, frame, gauss, hasNative, isAborted, keepVisible, lognormal, native, rand, safeHud, sleep, smoothScrollBy } from './human';
 import { persona, t, tempo } from './persona';
 
 /**
@@ -102,6 +102,7 @@ export class GhostCursor {
   mount(onStop: () => void) {
     if (this.host) return;
     this.host = document.createElement('pigeon-cursor');
+    keepVisible(this.host);
     this.root = this.host.attachShadow({ mode: 'closed' });
     this.root.innerHTML = `
       <style>${CSS}</style>
@@ -174,43 +175,55 @@ export class GhostCursor {
     const p = rand(2, 4); // easing steepness differs per move
     const ease = (x: number) => (x < 0.5 ? 0.5 * Math.pow(2 * x, p) : 1 - 0.5 * Math.pow(2 * (1 - x), p));
     const pauseAt = Math.random() < persona.hesitation * (dist > 300 ? 1 : 0.4) ? rand(0.35, 0.8) : -1;
-    let paused = false;
-
     const wobbleA = rand(0.008, 0.035), wobbleK = rand(2, 5), wobblePh = rand(0, 6.28);
     let nxr = 0, nyr = 0; // hand tremor: smoothed noise
-    let start = performance.now();
-    let lastHover = 0;
-    for (;;) {
-      if (isAborted()) throw new AbortError();
-      const x = clamp((performance.now() - start) / dur, 0, 1);
-      if (!paused && pauseAt > 0 && x >= pauseAt) {
-        paused = true;
-        const before = performance.now();
-        await sleep(Math.max(40, t(160, 0.5)));
-        start += performance.now() - before; // the pause doesn't count as movement time
-      }
+    // The whole move as points about a frame apart: [x, y, ms since the previous point]. A hesitation is a long gap.
+    const pts: [number, number, number][] = [];
+    const step = rand(14, 19);
+    let paused = false;
+    for (let el = step; ; el += step) {
+      const x = clamp(el / dur, 0, 1);
+      let gapMs = step;
+      if (!paused && pauseAt > 0 && x >= pauseAt) { paused = true; gapMs += Math.max(40, t(160, 0.5)); }
       // progress along the path isn't a clean ease: it surges and lags a little, occasionally creeping back
       const prog = clamp(ease(x) + wobbleA * Math.sin(2 * Math.PI * wobbleK * x + wobblePh) * Math.sin(Math.PI * x), 0, 1);
       const pt = path(prog);
       nxr = 0.82 * nxr + gauss(0, 0.28);
       nyr = 0.82 * nyr + gauss(0, 0.28);
       const taper = x > 0.92 ? (1 - x) / 0.08 : 1; // settle exactly on target
-      this.x = pt.x + nxr * taper;
-      this.y = pt.y + nyr * taper;
-      this.place();
-      const now = performance.now();
-      if (now - lastHover > rand(40, 90)) {
-        lastHover = now;
-        deepFromPoint(this.x, this.y)?.dispatchEvent(
-          new MouseEvent('mousemove', { bubbles: true, composed: true, clientX: this.x, clientY: this.y, view: VIEW }),
-        );
-      }
+      pts.push(x >= 1 ? [tx, ty, gapMs] : [pt.x + nxr * taper, pt.y + nyr * taper, gapMs]);
       if (x >= 1) break;
-      await frame();
+    }
+    if (hasNative()) {
+      // the browser moves the real pointer (trusted mousemove/over/enter on whatever is under it) while the drawn cursor follows
+      await Promise.all([native({ t: 'path', pts: pts.map(([x, y, g]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(g)] as [number, number, number]) }), this.play(pts, false)]);
+    } else {
+      await this.play(pts, true);
     }
     this.x = tx;
     this.y = ty;
     this.place();
+  }
+
+  /** Move the drawn cursor along planned points on their own clock. `events`: also send mousemoves (only when there is no real input). */
+  private async play(pts: [number, number, number][], events: boolean): Promise<void> {
+    const start = performance.now();
+    let due = 0, lastHover = 0;
+    for (const [x, y, gapMs] of pts) {
+      if (isAborted()) throw new AbortError();
+      due += gapMs;
+      const wait = start + due - performance.now();
+      if (wait > 40) await sleep(wait);
+      else if (wait > 0) await frame();
+      this.x = x;
+      this.y = y;
+      this.place();
+      const now = performance.now();
+      if (events && now - lastHover > rand(40, 90)) {
+        lastHover = now;
+        deepFromPoint(x, y)?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, composed: true, clientX: x, clientY: y, view: VIEW }));
+      }
+    }
   }
 
   /** Scroll the element into a comfortable part of the viewport the way a person would. */
@@ -229,6 +242,7 @@ export class GhostCursor {
     const tx = clamp(r.left + r.width * rand(0.15, 0.65), r.left + 3, r.right - 3);
     const ty = clamp(r.top + r.height * rand(0.25, 0.65), r.top + 3, r.bottom - 3);
     await this.moveTo(tx, ty);
+    if (hasNative()) return; // the real pointer is over it now: the browser sent mouseover/mouseenter itself
     const base = { bubbles: true, composed: true, clientX: tx, clientY: ty, view: VIEW };
     el.dispatchEvent(new MouseEvent('mouseover', base));
     el.dispatchEvent(new MouseEvent('mouseenter', { ...base, bubbles: false }));
@@ -253,13 +267,18 @@ export class GhostCursor {
     }
     await sleep(Math.max(60, t(rand(110, 260), 0.5))); // settle before pressing; sometimes a long look first
     if (Math.random() < 0.06) await sleep(t(600, 0.6));
+    const hold = clamp(lognormal(88, 0.38), 38, 260); // how long the button is held
+    if (hasNative()) {
+      this.ripple(this.x, this.y);
+      if (await native({ t: 'click', x: Math.round(this.x * 10) / 10, y: Math.round(this.y * 10) / 10, hold: Math.round(hold) })) return;
+    }
     const base = { bubbles: true, cancelable: true, composed: true, clientX: this.x, clientY: this.y, view: VIEW, button: 0 };
     const ptr = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
     el.dispatchEvent(new PointerEvent('pointerdown', { ...ptr, buttons: 1 }));
     el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
     (el as HTMLElement).focus?.({ preventScroll: true });
     this.ripple(this.x, this.y);
-    await sleep(clamp(lognormal(88, 0.38), 38, 260)); // how long the button is held
+    await sleep(hold);
     el.dispatchEvent(new PointerEvent('pointerup', ptr));
     el.dispatchEvent(new MouseEvent('mouseup', base));
     el.dispatchEvent(new MouseEvent('click', base));
@@ -293,6 +312,10 @@ export class GhostCursor {
       if (!el || unsafeTarget(el)) continue;
       await this.moveTo(x, y);
       await sleep(Math.max(50, t(rand(90, 260), 0.5)));
+      if (hasNative()) {
+        this.ripple(x, y);
+        if (await native({ t: 'click', x: Math.round(x), y: Math.round(y), hold: Math.round(clamp(lognormal(85, 0.38), 38, 240)) })) return true;
+      }
       const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, view: VIEW, button: 0 };
       el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
       this.ripple(x, y);

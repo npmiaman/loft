@@ -13,6 +13,28 @@ import { persona, t, tempo } from './persona';
 export { clamp, gauss, lognormal, rand };
 export const pick = <T,>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)] as T;
 
+/**
+ * Real input. When Loft's bridge drives the page (its shim sets window.__pigeon.native), every pointer move, wheel tick, click and key
+ * press is handed to the browser itself (Playwright's mouse and keyboard): the page gets trusted events (isTrusted), scrolling comes
+ * from wheel events the way a person's does, and nothing is dispatched from script. In the plain extension (no bridge) there is no
+ * such channel, and the callers fall back to their own events.
+ */
+export type NativeOp =
+  | { t: 'path'; pts: [number, number, number][] } // x, y, ms since the previous point
+  | { t: 'wheel'; steps: [number, number][] } // dy, ms since the previous tick
+  | { t: 'click'; x: number; y: number; hold: number }
+  | { t: 'key'; key: string; hold: number };
+const bridgeApi = () => (globalThis as any).__pigeon as { native?: boolean; input?: (op: NativeOp) => Promise<{ ok: boolean }> } | undefined;
+export const hasNative = () => !!bridgeApi()?.native;
+export async function native(op: NativeOp): Promise<boolean> {
+  const api = bridgeApi();
+  if (!api?.native || !api.input) return false;
+  if (aborted) throw new AbortError();
+  const r = await api.input(op);
+  if (aborted) throw new AbortError();
+  return !!r?.ok;
+}
+
 /** Abortable sleep, checked every 100ms. */
 export async function sleep(ms: number): Promise<void> {
   const end = Date.now() + ms;
@@ -43,7 +65,23 @@ const easings = [
   (x: number) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2), // ease-in-out
 ];
 
+/** One scroll gesture as wheel ticks about a frame apart, each the distance the easing covers in that frame. */
+function wheelSteps(delta: number, dur: number, ease: (x: number) => number): [number, number][] {
+  const n = Math.max(2, Math.round(dur / 16));
+  const out: [number, number][] = [];
+  let last = 0;
+  for (let i = 1; i <= n; i++) {
+    const pos = delta * ease(i / n);
+    const d = Math.round(pos - last);
+    if (d) { out.push([d, Math.round(dur / n)]); last += d; }
+  }
+  return out;
+}
+
 async function animateScroll(delta: number, dur: number, ease: (x: number) => number) {
+  if (hasNative()) { // the browser scrolls, from real wheel events
+    if (await native({ t: 'wheel', steps: wheelSteps(delta, dur, ease) })) return;
+  }
   const start = performance.now();
   let last = 0;
   for (;;) {
@@ -109,4 +147,13 @@ export function safeHud(text: string): string {
   return text
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
     .replace(/&lt;b&gt;/g, '<b>').replace(/&lt;\/b&gt;/g, '</b>');
+}
+
+/** Keep one of our own page elements (the cursor/HUD host, the floating window host) showing whatever the page's CSS says. Reddit hides
+ *  custom elements it hasn't defined (`:not(:defined) { visibility: hidden }`), and ours never get defined: without this the cursor and
+ *  HUD are on the page but invisible. Inline !important beats any rule in the page's stylesheets. */
+export function keepVisible(host: HTMLElement): void {
+  host.style.setProperty('visibility', 'visible', 'important');
+  host.style.setProperty('display', 'block', 'important');
+  host.style.setProperty('opacity', '1', 'important');
 }

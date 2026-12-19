@@ -6,6 +6,7 @@ import random
 import time
 from datetime import datetime
 
+from . import cadence
 from .bridge import clamp, lognormal
 from .state import State
 
@@ -32,7 +33,7 @@ def check_dm(st: State) -> dict:
     if d["paused_until"] > now:
         until = time.strftime("%H:%M", time.localtime(d["paused_until"]))
         return dict(ok=False, hard=True, reason=f"Paused until {until} (Reddit pushed back earlier)")
-    if not in_active_hours(s):
+    if not in_active_hours(s, cadence.wall(st.campaign)):
         return dict(ok=False, hard=True, reason=f"Outside active hours ({s['active_start']}:00–{s['active_end']}:00)")
     cap = effective_cap(s, now)
     if d["count"] >= cap:
@@ -64,14 +65,16 @@ def pause_for(st: State, seconds: float) -> None:
     st.save()
 
 
-def check_comment(st: State, now: float | None = None) -> dict:
-    """{'ok': True} or {'ok': False, 'reason'}: the same pause, and a per-day cap, for public comments."""
+def check_comment(st: State, now: float | None = None, cap: int | None = None) -> dict:
+    """{'ok': True} or {'ok': False, 'reason'}: the same pause, and a per-day cap, for public comments. `cap` replaces the account's
+    own setting (the calendar uses Pigeon's hard ceiling instead of the warm-up number)."""
     d, s = st.get_daily(), st.settings
     now = now or time.time()
+    cap = s.get("comments_per_day", 10) if cap is None else cap
     if d["paused_until"] > now:
         return {"ok": False, "reason": "commenting is paused on this account (rate limit or captcha)"}
-    if d.get("comments", 0) >= s.get("comments_per_day", 10):
-        return {"ok": False, "reason": f"daily comment cap reached ({d.get('comments', 0)}/{s.get('comments_per_day', 10)})"}
+    if d.get("comments", 0) >= cap:
+        return {"ok": False, "reason": f"daily comment cap reached ({d.get('comments', 0)}/{cap})"}
     return {"ok": True}
 
 

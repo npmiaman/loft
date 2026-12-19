@@ -19,6 +19,22 @@ PG_BIN = next((Path(p) for p in ("/opt/homebrew/opt/postgresql@17/bin", "/opt/ho
 _n = itertools.count()
 
 
+def pytest_addoption(parser):
+    parser.addoption("--runslow", action="store_true", default=False,
+                     help="also run the live-session tests marked slow (about 14 minutes more); run them before shipping")
+
+
+def pytest_collection_modifyitems(config, items):
+    """The live-session tests (a real browser driving a whole find/DM/post session) are marked slow and skipped day to day.
+    Run them with --runslow or PIGEON_SLOW=1, and always before shipping."""
+    if config.getoption("--runslow") or os.environ.get("PIGEON_SLOW") == "1":
+        return
+    skip = pytest.mark.skip(reason="slow live-session test: run with --runslow or PIGEON_SLOW=1")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)
+
+
 @pytest.fixture
 def any_site(monkeypatch):
     """Loft's browser opens Reddit only. A few suites need it to browse a local fixture server or a fake host, so they opt out of the guard here

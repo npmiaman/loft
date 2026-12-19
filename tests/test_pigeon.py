@@ -248,6 +248,7 @@ def page(browser):
     p.close()
 
 
+@pytest.mark.slow
 @needs_browser
 def test_content_script_commands(page):
     b = Bridge(page, pace=2)
@@ -259,9 +260,9 @@ def test_content_script_commands(page):
     assert page.evaluate("window.scrollY") > 100
     assert page.evaluate("!!document.querySelector('pigeon-cursor')")  # the on-page cursor is real
 
-    assert b.cmd({"cmd": "clickLink", "hrefIncludes": "/r/saas/comments/p1"})["ok"]
-    page.wait_for_url("**/comments/p1/**")
-    b.ready()  # full page load wiped the injection; ensure() reinstalls it
+    # the link is clicked with the real mouse after the command answers (it leaves the page): click_nav carries that click out
+    assert b.click_nav("/r/saas/comments/p1", "https://www.reddit.com/r/saas/comments/p1/never_typed/") is True  # clicked, not typed
+    assert "/comments/p1/" in page.url and "never_typed" not in page.url
     rp = b.cmd({"cmd": "readPost"})
     assert rp["post"]["author"] == "founder_amy" and sorted(c["author"] for c in rp["comments"]) == ["reader_one", "reader_two"]
 
@@ -276,6 +277,7 @@ def test_content_script_commands(page):
     assert page_global(page, "window.__log.comments") == [text]
 
 
+@pytest.mark.slow
 @needs_browser
 def test_dm_and_rate_limit_detection(page):
     b = Bridge(page, pace=2)
@@ -308,6 +310,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(agent_mod, "clamp", lambda x, lo, hi: min(x, 6))
 
 
+@pytest.mark.slow
 @needs_browser
 def test_find_session_queues_leads_upvotes_and_drafts(page, tmp_path, fast):
     st = make_state(tmp_path)
@@ -323,6 +326,7 @@ def test_find_session_queues_leads_upvotes_and_drafts(page, tmp_path, fast):
     assert all(l["status"] == "queued" for l in st.leads.values())  # find mode never DMs
 
 
+@pytest.mark.slow
 @needs_browser
 def test_dm_session_writes_and_sends(page, tmp_path, fast):
     st = make_state(tmp_path)
@@ -351,6 +355,7 @@ def test_ai_drafts_wait_for_approval(page, tmp_path, fast):
     assert l["status"] == "draft" and l["message"] and "alex_dev" not in page.seen["users"]
 
 
+@pytest.mark.slow
 @needs_browser
 def test_rate_limit_pauses_and_stops(page, tmp_path, fast):
     st = make_state(tmp_path)
@@ -516,6 +521,7 @@ def mock_context(browser):
         pass
 
 
+@pytest.mark.slow
 @needs_browser
 def test_attach_to_live_session_find_then_detach(mock_context, tmp_path, fast):
     """The session thread owns the browser; another thread (like the CLI or desktop app) attaches the agent over the

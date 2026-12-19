@@ -22,12 +22,13 @@ Every kind of job Claude can do with Loft and Pigeon, as the exact tool calls. C
 1. `extension_status()`: Profiles can't be created until the Pigeon extension is installed.
 2. `extension_install()`: Only if `installed` was false. Safe to repeat.
 3. `profile_create(name='Reddit 3', proxy='http://user:pass@host:port', proxy_name='resi-3', tags=['reddit'])`: One profile per account, each with its OWN proxy (accounts sharing an IP get linked).
-4. `profile_start(id='<id>', headless=False)`: Opens it in Camoufox with the agent attached. Headed is safer on real Reddit.
-5. `agent_status(id='<id>')`: Poll until it answers (the browser takes a few seconds). A 'not running' error just means keep waiting.
-6. **You (the person):** Sign in to Reddit in the browser window with the account's username and password. Never ask for or type the password yourself. Google/Apple sign-in is blocked, since Loft only opens Reddit.
-7. `agent_job(id='<id>', kind='doctor')`: Checks Reddit's page markup still matches the agent's selectors. Do this on every new account before sending anything.
-8. `agent_wait(id='<id>', seconds=60)`: Block until the job finishes (repeat while state is still 'running'). The result is in `last`; an error is in `error`.
-9. `agent_op(id='<id>', op='status')`: Confirms the account, the cap and the active hours.
+4. `proxy_set(id='<id>', proxy='http://user:pass@host:port', proxy_name='resi-3')`: If it was created without one: the person can paste the account's proxy right here. Tested before it's saved; never repeat the password.
+5. `profile_start(id='<id>', headless=False)`: Opens it in Camoufox with the agent attached. Headed is safer on real Reddit.
+6. `agent_status(id='<id>')`: Poll until it answers (the browser takes a few seconds). A 'not running' error just means keep waiting.
+7. **You (the person):** Sign in to Reddit in the browser window with the account's username and password. Never ask for or type the password yourself. Google/Apple sign-in is blocked, since Loft only opens Reddit.
+8. `agent_job(id='<id>', kind='doctor')`: Checks Reddit's page markup still matches the agent's selectors. Do this on every new account before sending anything.
+9. `agent_wait(id='<id>', seconds=60)`: Block until the job finishes (repeat while state is still 'running'). The result is in `last`; an error is in `error`.
+10. `agent_op(id='<id>', op='status')`: Confirms the account, the cap and the active hours.
 
 **Stop if:**
 - doctor reports failed checks: tell the user which, and don't run the agent until fixed.
@@ -300,9 +301,11 @@ Every kind of job Claude can do with Loft and Pigeon, as the exact tool calls. C
 1. `agent_stop(id='<id>')`: Stop any running job.
 2. `agent_op(id='<id>', op='leads_clear', args={'unsent': True})`: Optionally clear leads that were never sent. Everyone already contacted stays remembered, so nobody is messaged twice.
 3. `profile_stop(id='<id>')`: Close the browser and sync the profile.
+4. `profile_delete(id='<id>', confirm='<exact profile name>')`: ONLY if the person wants this account's browser gone for good (an old or test profile): removes it from the team and wipes its session (cookies, Reddit login, history, leads). Ask them first, then pass the profile's exact name.
 
 **Stop if:**
 - Don't clear sent leads: use unsent=True.
+- Never delete a profile the person hasn't named for deletion.
 
-**Done when:** profile_stop returned ok.
+**Done when:** profile_stop returned ok (and profile_delete, if they asked for it).
 

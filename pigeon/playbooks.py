@@ -7,7 +7,7 @@ operation names and the real settings: a playbook that names a tool or argument 
 WHO DOES WHAT: our side only FINDS (browses Reddit, reads, grades fit, queues leads and threads) and does the mechanical typing and
 clicking. Claude WRITES every DM, comment, post and reply, and reads what people write back.
 
-Conventions: `<id>` is a profile id from `profiles`, `<user>` a Reddit username, `<opp>` a comment id, `<idea>` a post idea id.
+Conventions: `<id>` is a profile name or id from `profiles` (e.g. "Leap1" or 5), `<user>` a Reddit username, `<opp>` a comment id, `<idea>` a post idea id.
 A step with `"human": true` is something only the person can do. Claude stops and asks, it never works around it."""
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ PLAYBOOKS: dict[str, dict] = {
             S("extension_status", "Profiles can't be created until the Pigeon extension is installed."),
             S("extension_install", "Only if `installed` was false. Safe to repeat."),
             S("profile_create", "One profile per account, each with its OWN proxy (accounts sharing an IP get linked).", name="Reddit 3", proxy="http://user:pass@host:port", proxy_name="resi-3", tags=["reddit"]),
+            S("proxy_set", "If it was created without one: the person can paste the account's proxy right here. Tested before it's saved; never repeat the password.", id="<id>", proxy="http://user:pass@host:port", proxy_name="resi-3"),
             S("profile_start", "Opens it in Camoufox with the agent attached. Headed is safer on real Reddit.", id="<id>", headless=False),
             S("agent_status", "Poll until it answers (the browser takes a few seconds). A 'not running' error just means keep waiting.", id="<id>"),
             HUMAN("Sign in to Reddit in the browser window with the account's username and password. Never ask for or type the password yourself. "
@@ -168,17 +169,45 @@ PLAYBOOKS: dict[str, dict] = {
         "title": "Write and post public comments where they help",
         "when": "The user wants visibility, karma, or to answer threads rather than DM.",
         "steps": [
+            S("communities", "If the client has subreddit playbooks: which subs to work (tier A first), where the product may be named, and what it must never claim.", client="titru"),
+            S("community_status", "For THIS account, today: each sub's mode (off / normal / promo), comments and posts left, whether its window is open now, and why promo isn't allowed yet. Write only for subs with room left; in a 'normal' sub never name the brand. If it has a plan, plan.due lists this week's planned comments: post those first, word for word, with opportunity_add on their thread (find it by title if there's no url; skip dead threads), then fill plan.fresh_plain_this_week with your own plain comments.", id="<id>"),
             S("opportunities", "Threads the agent found. `draft` is EMPTY: you write it. `snippet` is what the post says.", id="<id>"),
+            S("community", "Before writing for a sub, read its playbook: product rule, requirements, the comment mix to aim for, best time, its rules quoted.", client="titru", subreddit="IndianHaircare"),
             S("read_reddit_thread", "Read the whole thread (and the top comments) before commenting, so you add something new.", url="https://www.reddit.com/r/saas/comments/abc123/"),
             S("opportunity_edit", "Write the comment for a thread the agent found. It must be useful on its own; mention the product only if it truly answers the question.", id="<id>", opp_id="<opp>", draft="..."),
             S("opportunity_add", "OR comment on a thread YOU picked (e.g. from browse_reddit_feed).", id="<id>", url="https://www.reddit.com/r/saas/comments/abc123/x/", draft="...", subreddit="saas"),
+            S("community_check", "Check each draft against the sub's playbook. Fix every `problem` (the agent refuses to post one that has any): naming the product where it isn't allowed, no disclosure, a claim, a link.", client="titru", subreddit="IndianHaircare", text="...", kind="comment"),
             S("opportunity_skip", "Drop threads that are old, off-topic, or where promotion would break the sub's rules.", id="<id>", opp_id="<opp>"),
             S("post_comment", "Post one written comment through the agent.", id="<id>", opp_id="<opp>"),
             S("opportunities", "Verify: the comment's status is now 'posted'.", id="<id>"),
         ],
         "stop_if": ["Never post two comments with the same text, or the same link in several subreddits.",
-                    "Read the subreddit's tone first: match it. No pitch in a thread where nobody asked for a solution."],
+                    "Read the subreddit's tone first: match it. No pitch in a thread where nobody asked for a solution.",
+                    "Where the client has playbooks, the sub's `mention` rule decides if the product may be named at all; most comments never name it.",
+                    "mode 'off': don't write for that sub at all. mode 'normal': plain helpful comments and posts, no brand, no link, even if the thread asks. "
+                    "mode 'promo': the brand may be named where the sub's mention rule allows, with the disclosure. The mode is decided per sub, per account, per day: re-check it, don't remember it.",
+                    "A draft the agent refuses comes back with `rejected` (your text and why). If the reason is the brand or a rule, rewrite it; if it's a cap or the posting window, leave it, it goes later on its own."],
         "done_when": "Every pending comment is posted or skipped.",
+    },
+    "client_playbook": {
+        "title": "Set up a new client's subreddits: where, how much, when, and when promotion is allowed",
+        "when": "A new client (or new subs for one): the user says 'pick subreddits for X', 'set up the strategy for X', or communities() has no playbook for them.",
+        "steps": [
+            S("communities", "See which clients already have playbooks and the shape one takes (the new_client hint).", client=""),
+            S("community_research", "Read each candidate sub as it is now: subscribers, every rule in full, 100 recent posts timed in the client's timezone, recent titles. Up to 15 subs, slow and read-only.", id="<id>", subreddits=["IndianHaircare", "SkincareAddictionIndia"], tz="Asia/Kolkata"),
+            WAIT,
+            S("read_reddit_thread", "Read a few top threads in the subs that look right, to learn the tone and what gets removed.", url="https://www.reddit.com/r/saas/comments/abc123/"),
+            S("community_save", "Write the playbook: per sub tier (A/B/C, X = don't touch), mention and post rules from THEIR rules, comment types, never-list, an example. limits, schedule and promo default from tier and timing; set them only where you have a reason. It is refused if anything is missing or an example breaks the sub's own rule.",
+              playbook={"client": "acme", "title": "Acme", "product": "Acme", "disclosure": "(I work on Acme)", "claims_note": "No medical claims.",
+                        "ground_rules": ["Help first."], "subreddits": {"saas": {"tier": "B", "fit": "...", "mention": "if_asked", "mention_rule": "...",
+                        "post": "help_only", "post_rule": "...", "links_ok": False, "requirements": [], "comment_types": ["answer"], "never": ["..."]}}}),
+            S("community_set", "Adjust one sub later: a tighter cap, quiet hours, promo days, or approved=true once mods say yes.", client="acme", subreddit="saas", fields={"limits": {"comments_per_day": 1}}),
+            S("community_status", "Check what it means for an account today: which subs are off, normal or promo, and why.", id="<id>"),
+        ],
+        "stop_if": ["Never invent rules, timing or subscriber counts: use what community_research returned. If timing says too little data, leave the schedule at its defaults.",
+                    "A sub whose rules ban self-promotion is mention 'never' (normal only, forever) or tier X. When unsure, ask the user, or use mod_approval.",
+                    "Promo is never a default: it needs campaign day, karma, a warmup of plain comments, the 1-in-N ratio and the weekly cap. Don't loosen those without the user saying so."],
+        "done_when": "community_save returned the overview and community_status shows every sub with a mode.",
     },
     "handle_replies": {
         "title": "Read how each conversation has gone, then take it forward",
@@ -290,9 +319,10 @@ PLAYBOOKS: dict[str, dict] = {
             S("agent_stop", "Stop any running job.", id="<id>"),
             AO("leads_clear", "Optionally clear leads that were never sent. Everyone already contacted stays remembered, so nobody is messaged twice.", unsent=True),
             S("profile_stop", "Close the browser and sync the profile.", id="<id>"),
+            S("profile_delete", "ONLY if the person wants this account's browser gone for good (an old or test profile): removes it from the team and wipes its session (cookies, Reddit login, history, leads). Ask them first, then pass the profile's exact name.", id="<id>", confirm="<exact profile name>"),
         ],
-        "stop_if": ["Don't clear sent leads: use unsent=True."],
-        "done_when": "profile_stop returned ok.",
+        "stop_if": ["Don't clear sent leads: use unsent=True.", "Never delete a profile the person hasn't named for deletion."],
+        "done_when": "profile_stop returned ok (and profile_delete, if they asked for it).",
     },
 }
 

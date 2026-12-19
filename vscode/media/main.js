@@ -41,7 +41,7 @@
 
   // --- tool presentation -------------------------------------------------------------------------------------------
   // every tool's icon, title and LIVE rule come from tools.js (also what the node tests and the server-drift test read)
-  const { present, arg: catalogArg, isLive } = window.PigeonTools;
+  const { present, arg: catalogArg, isLive, safeInput } = window.PigeonTools;
   const pretty = n => n.replace(/^mcp__pigeon__/, '').replace(/_/g, ' ');
   function fmtInput(i) { try { return JSON.stringify(i, null, 2); } catch { return String(i); } }
   // Claude Code style: a short argument next to the tool name, and the real input (not JSON) in the IN block.
@@ -59,7 +59,8 @@
     if (name === 'Read') return i.file_path || '';
     if (name === 'WebSearch') return i.query || '';
     if (name === 'WebFetch') return i.url || '';
-    return Object.keys(i).length ? fmtInput(i) : '';
+    const shown = safeInput(name, i);
+    return Object.keys(shown).length ? fmtInput(shown) : '';
   }
 
   // --- tiny markdown -----------------------------------------------------------------------------------------------
@@ -165,6 +166,17 @@
     if (nearBottom()) scroll();
     return el;
   }
+  // A failed step only counts if nothing later in the same turn redid it successfully (the same tool, finished without an error):
+  // a refusal Claude answers by retrying correctly, e.g. "pass the profile's name to confirm", ends well and isn't shown as a failure.
+  function recovered(card) {
+    const scope = card.closest('.turn') || log;
+    let after = false;
+    for (const x of scope.querySelectorAll('.card.tline')) {
+      if (x === card) { after = true; continue; }
+      if (after && x._tool === card._tool && !x.classList.contains('error') && !x.classList.contains('run')) return true;
+    }
+    return false;
+  }
   function updGroup(g) {
     if (!g) return;
     let ms = 0, read = 0, bash = 0, web = 0, pig = 0, other = 0, failed = 0;
@@ -174,7 +186,14 @@
         const n = it._tool;
         if (n === 'Read') read++; else if (n === 'Bash') bash++; else if (n === 'WebSearch' || n === 'WebFetch') web++;
         else if (n.startsWith('mcp__pigeon__')) pig++; else other++;
-        if (it.classList.contains('error')) failed++;
+        if (it.classList.contains('error')) {
+          const ok = recovered(it); // retried later in this turn and it worked: not a failure worth flagging
+          it.classList.toggle('recovered', ok);
+          const st = it.querySelector('.st');
+          st.textContent = ok ? '' : 'failed'; // recovered: just a small red dot (CSS)
+          st.title = ok ? 'This step failed, then worked when it was retried' : '';
+          if (!ok) failed++;
+        }
       }
     }
     const parts = [];
@@ -334,6 +353,7 @@
       }
       if (oc.childNodes.length) body.appendChild(out);
       if (!body.childNodes.length) c.classList.add('nobody');
+      (turn || log).querySelectorAll('.acts').forEach(updGroup); // a success can clear an earlier step's failure, in any group of this turn
       updGroup(c.closest('.acts'));
       setWorking(running);
     },
@@ -465,7 +485,7 @@
 
   // The webview files load fresh from disk, but the extension host only updates on a window reload.
   // If they disagree, say so instead of silently half-working.
-  const UI_VERSION = '0.7.0';
+  const UI_VERSION = '0.7.3';
   const stale = document.getElementById('stale');
   stale.querySelector('button').onclick = () => vscode.postMessage({ type: 'reload' });
 

@@ -40,7 +40,9 @@ export async function buildProfile(url: string, siteText: string, extra: string)
       '"buyingSignals":[str] (5-10 post patterns like "looking for alternative to X", "anyone recommend ..."),' +
       '"competitors":[str],"subredditIdeas":[str] (20-25 real subreddit names without r/, ranging from niche to broad),' +
       '"searchQueries":[str] (6-10 reddit search queries)}. Use only subreddits you are confident exist.',
-    user: `WEBSITE (${url}):\n${siteText}\n\nEXTRA CONTEXT FROM THE FOUNDER:\n${extra || '(none)'}`,
+    user: siteText
+      ? `WEBSITE (${url}):\n${siteText}\n\nEXTRA CONTEXT FROM THE FOUNDER:\n${extra || '(none)'}`
+      : `THE FOUNDER'S DESCRIPTION OF THE PRODUCT (the website was not read${url ? `; it is ${url}` : ''}):\n${extra}`,
     maxTokens: 3500,
     temperature: 0.4,
   });

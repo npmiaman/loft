@@ -28,7 +28,7 @@ export default function FirstRun({ goto }: { goto: (t: string) => void }) {
 
   return (
     <div className="card">
-      <h3>Get Pigeon ready <span className="mut">({steps.filter((x) => x.done).length} of 4 done)</span></h3>
+      <h3>Get Pigeon ready <span className="mut">({steps.filter((x) => x.done).length} of {steps.length} done)</span></h3>
       <ol className="steps">
         {steps.map((st, i) => (
           <li key={st.id} className={st.id === current ? 'now' : st.done ? 'done' : ''} aria-current={st.id === current ? 'step' : undefined}>

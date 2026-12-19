@@ -21,13 +21,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import os
 import time
 from typing import Any
 
 import httpx
 
-from . import control
+from . import control, names
 from .client import PigeonError
 from .netguard import direct_client, require_loopback
 
@@ -92,6 +93,7 @@ class Backend:
         self.max_live = allowance.browsers()  # the plan: one browser = one profile
         self.home = home
         self._claude_writes_on: set[int] = set()
+        self._app_start_tried, self._app_log = False, None
         self.http = direct_client(base_url=self.base, headers={"X-API-Key": self.key}, timeout=30.0, transport=transport)
 
     def _relay_active(self) -> Any:
@@ -107,6 +109,34 @@ class Backend:
         return self._send and not REQUEST_NO_SEND.get()
 
     # ---- profiles (the desktop app's /v1 API) ----
+    def _start_app(self) -> bool:
+        """When Claude starts `pigeon mcp` on someone's own computer, nobody has to start Loft first: if its API doesn't answer, start it in the
+        background (no window), once, and wait for it. Never on a server (it's started there by deploy/host), never for a remote base URL, and
+        PIGEON_AUTOSTART_APP=0 turns it off. Its output goes to a log file, never to this process's stdout (that's the MCP channel)."""
+        from urllib.parse import urlparse
+        from .netguard import is_loopback_host
+        u = urlparse(self.base)
+        if self._app_start_tried or os.environ.get("PIGEON_HOSTED") or os.environ.get("PIGEON_AUTOSTART_APP", "1") == "0" \
+                or not is_loopback_host(u.hostname or "") or os.environ.get("PIGEON_API_BASE"):
+            return False
+        self._app_start_tried = True
+        import subprocess
+        from .client import HOME
+        from .desktop import self_cmd
+        HOME.mkdir(parents=True, exist_ok=True)
+        self._app_log = HOME / "app.log"
+        with open(self._app_log, "ab") as out:
+            subprocess.Popen(self_cmd("app", "--no-window", "--port", str(u.port or 4410)), stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)  # outlives this MCP session: open browsers keep running
+        end = time.monotonic() + float(os.environ.get("PIGEON_APP_START_WAIT") or 40)
+        while time.monotonic() < end:
+            try:
+                self.http.get("/profiles")
+                return True
+            except httpx.ConnectError:
+                time.sleep(0.5)
+        return False
+
     def _api(self, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> Any:
         hub = self._relay_active()
         if hub is not None:
@@ -120,7 +150,13 @@ class Backend:
         try:
             r = self.http.request(method, path, json=body, timeout=timeout)
         except httpx.ConnectError:
-            raise RuntimeError("The Pigeon app isn't running. Start it with `pigeon app --no-window` (it serves the API on :4410).")
+            if (self.relay if self.relay is not None else _ACTIVE_RELAY) is not None:  # a server waiting for someone's own browsers
+                raise RuntimeError("No browser is connected to this server, and there is no Loft on the server itself. On your own computer run "
+                                   "`pigeon bridge https://<this server's domain>` (it starts nothing on the server: your browsers stay on your machine).")
+            if not self._start_app():
+                where = f" Its log: {self._app_log}" if self._app_log else ""
+                raise RuntimeError("The Pigeon app isn't running and couldn't be started. Start it with `pigeon app --no-window` (it serves the API on :4410)." + where)
+            r = self.http.request(method, path, json=body, timeout=timeout)
         if r.status_code == 401:
             raise RuntimeError("The Pigeon API key was rejected. It's the one printed by `pigeon apikey` (or set PIGEON_API_KEY).")
         if not r.is_success:
@@ -129,9 +165,10 @@ class Backend:
         return r.json() if r.content else {}
 
     def profiles(self) -> list[dict]:
-        keep = ("id", "name", "os", "running", "tags", "notes", "proxy_host", "start_url")
+        keep = ("id", "name", "os", "running", "tags", "notes", "start_url")
         relayed = self._relay_active() is not None
-        return [{k: p[k] for k in keep if k in p} | {"live": bool(p.get("live")) if relayed else control.is_live(p["id"], self.home)}
+        return [{k: p[k] for k in keep if k in p} | {"proxy_host": self._proxy_host(p),  # the host only: Loft's `proxy` carries the password
+                                                      "live": bool(p.get("live")) if relayed else control.is_live(p["id"], self.home)}
                 for p in self._api("GET", "/profiles")]
 
     def _is_live(self, pid: int) -> bool:
@@ -174,29 +211,76 @@ class Backend:
         except Exception as e:
             raise RuntimeError(f"Couldn't read the team's limits: {e}")
 
+    @staticmethod
+    def _proxy_host(prof: dict) -> str | None:
+        """The host of a profile's proxy, from what Loft's API returns (`proxy`: {server, username, password, name}); never the credentials."""
+        if prof.get("proxy_host"):
+            return prof["proxy_host"]
+        server = (prof.get("proxy") or {}).get("server") or ""
+        if not server:
+            return None
+        from urllib.parse import urlsplit
+        try:
+            return urlsplit(server if "://" in server else "http://" + server).hostname
+        except ValueError:
+            return None
+
     def proxy_check(self, pid: int) -> dict:
         """Is this profile's browser on a proxy? Says so plainly and what to ask the person. Never returns the address or credentials."""
         prof = next((p for p in self._api("GET", "/profiles") if p["id"] == pid), None)
         if prof is None:
             raise RuntimeError(f"No profile {pid}.")
-        configured = bool(prof.get("proxy_host"))
-        out: dict = {"id": pid, "name": prof.get("name"), "proxy_configured": configured, "proxy_host": prof.get("proxy_host") or None}
+        host = self._proxy_host(prof)
+        configured = bool(host)
+        out: dict = {"id": pid, "name": prof.get("name"), "proxy_configured": configured, "proxy_host": host,
+                     "proxy_name": (prof.get("proxy") or {}).get("name") or None}
         live_on: bool | None = None
         if self._is_live(pid):
             net = self.status(pid).get("network") or {}
             live_on = net.get("proxied")
             out["running_on_proxy"] = live_on
-            out["proxy_name"] = net.get("proxy_name") or None
+            out["proxy_name"] = net.get("proxy_name") or out.get("proxy_name")
         if configured and live_on is not False:
             out["verdict"] = "connected"
-            out["ask_person"] = (f"Profile {pid} ({prof.get('name')}) is on a proxy ({prof.get('proxy_host')}). Keep it, or change it? "
-                                 "If they want to change it, call proxy_open_loft.")
+            out["ask_person"] = (f"Profile {pid} ({prof.get('name')}) is on a proxy ({host}). Keep it, or change it? "
+                                 "If they want to change it, ask them to paste the new one and call proxy_set.")
         else:
             out["verdict"] = "not connected"
             out["ask_person"] = (f"Profile {pid} ({prof.get('name')}) is NOT on a proxy: Reddit sees the person's own IP. "
-                                 "Ask: continue without one, or add a proxy now? If they want one, call proxy_open_loft and wait for them to say it's saved, then call proxy_check again. "
+                                 "Ask: continue without one, or add a proxy now? If they want one, ask them to paste it here (scheme://user:pass@host:port or host:port:user:pass) "
+                                 "and call proxy_set: it's tested before it's saved. (proxy_open_loft is for typing it into Loft instead.) "
                                  "A running profile needs a restart (profile_stop, profile_start) to pick up a new proxy.")
         out["note"] = "Ask the person and wait for their answer. Don't start campaign work on an unproxied account until they've chosen."
+        return out
+
+    def proxy_set(self, pid: int, proxy: str, proxy_name: str = "", test: bool = True) -> dict:
+        """Give a profile its proxy from the chat: tested first (nothing is saved if it doesn't work), then saved on the profile. The answer
+        names only the host and the exit IP, never the username or password. proxy='' removes the profile's proxy."""
+        from urllib.parse import urlsplit
+        from .cli import BadInput, parse_proxy
+        pid = int(pid)
+        prof = next((p for p in self._api("GET", "/profiles") if p["id"] == pid), None)
+        if prof is None:
+            raise RuntimeError(f"No profile {pid}.")
+        open_now = bool(prof.get("running")) or self._is_live(pid)
+        restart = f" {prof['name']} is open: restart it (profile_stop({pid}), then profile_start({pid})) for the browser to use it." if open_now else ""
+        if not proxy.strip():
+            self._api("PATCH", f"/profiles/{pid}", {"proxy": ""})
+            return {"ok": True, "proxy_host": None, "note": f"Removed the proxy from {prof['name']}: it now uses this machine's own IP.{restart}"}
+        try:
+            host = urlsplit(parse_proxy(proxy)["server"]).hostname
+        except BadInput as e:
+            raise RuntimeError(str(e))
+        out: dict = {"ok": True, "proxy_host": host}
+        if test:
+            r = self._api("POST", "/proxy/test", {"proxy": proxy})
+            if not r.get("ok"):
+                raise RuntimeError(f"That proxy didn't work, so I didn't save it: {r.get('error') or 'no answer'}")
+            out |= {"exit_ip": r.get("ip"), "ms": r.get("ms")} | ({"warning": r["warning"]} if r.get("warning") else {})
+        body = {"proxy": proxy} | ({"proxy_name": proxy_name.strip()[:60]} if proxy_name.strip() else {})
+        self._api("PATCH", f"/profiles/{pid}", body)
+        out["note"] = (f"Saved on {prof['name']}" + (f": it exits at {out['exit_ip']} ({out['ms']} ms)." if out.get("exit_ip") else ".")
+                       + " Don't repeat the username or password back to the person." + restart)
         return out
 
     def proxy_open_loft(self, pid: int | None = None) -> dict:
@@ -221,6 +305,32 @@ class Backend:
         return {"opened": bool(opened), "url": url,
                 "note": f"Loft is at {url}.{who} Ask the person to tell you when it's saved, then call proxy_check again."
                         + ("" if opened else " Couldn't open a browser from here: give the person the URL.")}
+
+    def profile_delete(self, pid: int, confirm: str = "") -> dict:
+        """Delete a browser profile for good: removed from the team, and its session on this machine (cookies, the Reddit login, history,
+        the agent's leads and notes) wiped. Refused while it is open, and unless `confirm` is the profile's exact name, because it can't
+        be undone."""
+        pid = int(pid)
+        prof = next((p for p in self._api("GET", "/profiles") if p["id"] == pid), None)
+        if prof is None:
+            raise RuntimeError(f"No profile {pid}.")
+        name = prof.get("name") or ""
+        if confirm.strip() != name:
+            raise RuntimeError(f"Deleting profile {pid} ({name!r}) removes it and wipes its session (cookies, the Reddit login, history, its leads); "
+                               f"it can't be undone. Ask the person, then call again with confirm={name!r}.")
+        if self._is_live(pid) or prof.get("running"):
+            raise RuntimeError(f"Profile {pid} ({name}) is open. Close it first with profile_stop({pid}), then delete it.")
+        self._api("DELETE", f"/profiles/{pid}")
+        wiped = None
+        if self._relay_active() is None:  # relayed: the session lives on the person's own computer, not here
+            import shutil
+            from . import engine
+            folder = (self.home or engine.PROFILES) / str(pid)
+            if folder.exists():
+                shutil.rmtree(folder)
+                wiped = str(folder)
+        return {"ok": True, "deleted": {"id": pid, "name": name}, "wiped_local_session": wiped,
+                "note": "Removed from the team" + (" and its session wiped from this machine." if wiped else " (no session was stored on this machine).")}
 
     def profile_stop(self, pid: int) -> dict:
         self._api("POST", f"/profiles/{pid}/stop")
@@ -574,6 +684,11 @@ INSTRUCTIONS = (
     "people write back. Pigeon is your hands: it holds the accounts, sends within each account's limits and the team's shared limits, "
     "reads the inbox, and remembers who was already contacted so nobody is messaged twice. Call playbooks() first and follow the one "
     "that matches the request. "
+    "CAMPAIGNS: each account runs a campaign by day (warm up, then join the conversation, then outreach; posts once it has the karma). "
+    "Its sessions (Start session in the Pigeon panel, or campaign_start) browse, read, upvote, join and find on their own, and deliver "
+    "what you wrote as today's phase allows. When working on an account, call campaign(id) first and write everything in its to_write "
+    "(replies first: reply_later; comments: opportunity_edit; DMs: lead_edit + lead_approve; a post: idea_add). Don't send ahead of the "
+    "phase: a warm-up account posts and DMs nothing. "
     "To find: read Reddit with whatever you have (browse_reddit_feed / read_reddit_thread, the agent_job scan job on a profile, or your own "
     "web tools or browser), judge fit yourself, then queue people with leads_add (their own words and why they fit) and comment targets "
     "with opportunity_add. Never queue someone you haven't read. "
@@ -610,12 +725,39 @@ def build_server(backend: Backend):
     return srv
 
 
+# a profile argument's annotation -> the same, also accepting a name
+_NAMED = {"int": "int | str", "int|None": "int | str | None", "list[int]": "list[int | str]", "list[int]|None": "list[int | str] | None"}
+
+
 def register(srv, backend: Backend) -> None:
     """Add the orchestrator tools to `srv`. Tool functions are thin: Backend does the work, in a thread so a slow call never stalls the stdio loop."""
     def tool(fn):
+        # every profile argument (`id`, `ids`) takes a name too: "Titru1" or 8. The schema says so; names become ids here.
+        refs = [n for n in ("id", "ids") if n in fn.__annotations__]
+        for n in refs:
+            fn.__annotations__[n] = _NAMED.get(str(fn.__annotations__[n]).replace(" ", ""), fn.__annotations__[n])
+        sig = inspect.signature(fn)
+
+        def by_name(a, k):
+            got = sig.bind_partial(*a, **k)
+            vals = [got.arguments.get(n) for n in refs]
+            if all(v is None or isinstance(v, int) or (isinstance(v, list) and all(isinstance(x, int) for x in v)) for v in vals):
+                return a, k
+            try:
+                profs = b.profiles() if names.needs_lookup(*vals) else []
+                for n in refs:
+                    v = got.arguments.get(n)
+                    if v is not None:
+                        got.arguments[n] = [names.resolve(x, profs) for x in v] if isinstance(v, list) else names.resolve(v, profs)
+            except names.NoSuchProfile as e:
+                raise RuntimeError(str(e))
+            return got.args, got.kwargs
+
         @functools.wraps(fn)  # keeps the real signature, which is what the SDK turns into the tool's input schema
         async def wrapped(*a, **k):
             try:
+                if refs:
+                    a, k = await asyncio.to_thread(by_name, a, k)
                 return await asyncio.to_thread(fn, *a, **k)
             except RuntimeError as e:
                 # The SDK hides the text of ordinary exceptions from the client; a ToolError's text reaches Claude. Every message
@@ -633,12 +775,77 @@ def register(srv, backend: Backend) -> None:
 
     @tool
     def playbook(name: str) -> dict:
-        """One playbook: the exact tool calls to make, in order, with example arguments (<id> = profile id), what to check, when to stop, and the rules that apply to all of them. Follow it, adapting the arguments."""
+        """One playbook: the exact tool calls to make, in order, with example arguments (<id> = profile name or id), what to check, when to stop, and the rules that apply to all of them. Follow it, adapting the arguments."""
         from .playbooks import get
         try:
             return get(name)
         except KeyError as e:
             raise RuntimeError(str(e.args[0]))
+
+    @tool
+    def communities(client: str = "") -> dict:
+        """Per-subreddit playbooks for a client (e.g. 'titru', 'leap'): its ground rules, disclosure line, claims it must never make, and every subreddit we work with its tier (A daily, B regular, C occasional, X avoid), where the product may be named and what may be posted. With no client: the clients that have one. Read this before planning where to comment or post."""
+        from . import communities as cm
+        if not client:
+            return {"clients": cm.clients(), "new_client": "No playbook yet? Follow the client_playbook playbook: community_research, then community_save."}
+        try:
+            return cm.overview(cm.load(client))
+        except KeyError as e:
+            raise RuntimeError(str(e.args[0]))
+
+    @tool
+    def community(client: str, subreddit: str) -> dict:
+        """How one subreddit works for this client, in full: what it allows, whether and how the product may be named, post rules, karma/flair/title requirements, the comment mix to aim for, what to write, what never to do, the best days and hours, and the sub's own rules quoted. Read it before writing anything for that sub."""
+        from . import communities as cm
+        try:
+            pb = cm.load(client)
+        except KeyError as e:
+            raise RuntimeError(str(e.args[0]))
+        s = cm.sub(pb, subreddit)
+        if not s:
+            raise RuntimeError(f"r/{subreddit} isn't in {client}'s playbook. Read its rules with research_a_community, and treat it as product-never.")
+        return {**s, "disclosure": pb["disclosure"], "claims": pb["claims_note"], "ground_rules": pb["ground_rules"], "data": pb["data_note"]}
+
+    @tool
+    def community_check(client: str, subreddit: str, text: str, kind: str = "comment", thread_title: str = "") -> dict:
+        """Check a draft (kind: comment, reply or post; for a post put the title and body in text) against the client's rules and the sub's playbook before saving it. `problems` must be fixed: the agent refuses to post a draft that has any. `warnings` are worth a second look. thread_title matters where the product is allowed only in a promotion thread."""
+        from . import communities as cm
+        try:
+            return cm.check(cm.load(client), subreddit, text, kind, thread_title)
+        except KeyError as e:
+            raise RuntimeError(str(e.args[0]))
+
+    @tool
+    def community_status(id: int) -> dict:
+        """For one account: every sub in its client's playbook and where the account stands there NOW. mode: 'off' (never touch it), 'normal' (help, comment and post like any member: never name the product) or 'promo' (the product may be named the way the sub's rule says). Plus why it isn't promo yet (campaign day, karma, too few plain comments there, the 1-in-N ratio, this week's mentions used), what's used and left (comments today, posts, mentions this week) and when comments and posts are next allowed (the sub's own hours). Read it before planning who writes what where."""
+        return b.op(id, "community_status")
+
+    @tool
+    def community_research(id: int, subreddits: list[str], tz: str = "UTC") -> dict:
+        """Research subreddits for a NEW client's playbook through a running profile: each sub's description, sidebar, every rule in full, members, and its rhythm from its 100 newest posts (posts per day; which 3-hour blocks and weekdays get more discussion, in time zone tz, e.g. 'Asia/Kolkata'). Up to 15 per call. Starts a job: agent_wait(id), then the facts are in `last.facts`. Then write the playbook and save it with community_save."""
+        return b.agent_job(id, "sub_facts", {"names": subreddits, "tz": tz})
+
+    @tool
+    def community_save(playbook: dict) -> dict:
+        """Save a whole client playbook (new client, or a full rewrite). Required: client (short name, e.g. 'acme'), title, product (one line), disclosure (the line to use when the product is named), claims_note, ground_rules (list), and subreddits: {name: {tier A|B|C|X, fit, mention never|if_asked|relevant_reply|promo_thread|mod_approval, mention_rule, post no|help_only|promo_thread|mod_approval, post_rule, links_ok, requirements (the sub's rules that bind us, quoted), comment_types, never, optional: comment_mix {type: %}, post_formats, examples [{kind, thread, text}], timing (from community_research), rules (quoted), limits {comments_per_day, comments_per_week, posts_per_week, posts_per_month, promo_per_week}, schedule {tz, comment_hours ['09-12',...], post_hours, post_days ['Mon',...]}, promo {min_day, min_karma, warmup_comments, ratio, days}}}. Optional at the top: match (names/domains that tie an account's product to this client), mentions (regexes that count as naming it), banned_claims (regexes), promo_policy (the promo defaults for every sub), limits_by_tier, timezone, data_note. Anything left out falls back to the tier's defaults (A: 3 comments/day, 12/week, 2 posts/month, 2 mentions/week; B: 2, 6, 1, 1; C: 1, 3, 1, 1; X: none; promotion from campaign day 15, 50 karma, after 5 plain comments in the sub, at most 1 in 10 of our comments there). Every example is checked against the rules. Never invent rules or numbers: use what community_research returned."""
+        from . import communities as cm
+        try:
+            f = cm.save(playbook)
+        except ValueError as e:
+            raise RuntimeError(f"Not saved: {e}")
+        pb = cm.load(f.stem)
+        return {"saved": str(f), "client": pb["client"], "subreddits": len(pb["subreddits"]), "overview": cm.overview(pb)}
+
+    @tool
+    def community_set(client: str, subreddit: str, fields: dict) -> dict:
+        """Change one sub in a client's playbook (or add one): e.g. {approved: true} once its mods OK the product, {tier: 'X'} to drop it, {limits: {comments_per_day: 1}}, {schedule: {post_hours: ['18-21']}}, {promo: {days: ['Sat']}} for a sub with a weekly promotion thread, {mention: 'never'}. limits, schedule and promo merge with what's there."""
+        from . import communities as cm
+        try:
+            return cm.set_sub(client, subreddit, fields)
+        except KeyError as e:
+            raise RuntimeError(str(e.args[0]))
+        except ValueError as e:
+            raise RuntimeError(f"Not saved: {e}")
 
     @tool
     def profiles() -> list[dict]:
@@ -661,9 +868,19 @@ def register(srv, backend: Backend) -> None:
         return b.proxy_check(id)
 
     @tool
+    def proxy_set(id: int, proxy: str, proxy_name: str = "", test: bool = True) -> dict:
+        """Add or change a profile's proxy right here in the chat. proxy: what the person pasted, as scheme://user:pass@host:port (http, https, socks5) or host:port:user:pass; '' removes it. It is tested first and NOT saved if it doesn't work. The answer has only the host and exit IP: never repeat the username or password back. An open profile needs a restart to use it."""
+        return b.proxy_set(id, proxy, proxy_name, test)
+
+    @tool
     def proxy_open_loft(id: int | None = None) -> dict:
         """Open the Loft app in the person's browser so they can add or change the profile's proxy themselves (credentials never pass through you). Call it only when they say they want to; then wait for them to confirm and call proxy_check again."""
         return b.proxy_open_loft(id)
+
+    @tool
+    def profile_delete(id: int, confirm: str = "") -> dict:
+        """Delete an old browser profile for good: removed from the team and its session (cookies, Reddit login, history, the agent's leads) wiped from this machine. Can't be undone. ALWAYS ask the person first; then pass confirm = the profile's exact name. Refused while the profile is open (profile_stop first)."""
+        return b.profile_delete(id, confirm)
 
     @tool
     def profile_stop(id: int) -> dict:
@@ -703,7 +920,7 @@ def register(srv, backend: Backend) -> None:
 
     @tool
     def agent_op(id: int, op: str, args: dict | None = None) -> dict:
-        """Run any state operation on a session, e.g. product_set {fields}, subs_edit, template_set, template_spin, leads_import,
+        """Run any state operation on a session, e.g. product_set {fields}, subs_edit {add, enable, disable, remove, risk: {sub: low|medium|high}}, template_set, template_spin, leads_import,
         ideas_generate, team_publish, settings_set {pairs}. Limits (daily cap, active hours, pacing) are refused unless the server has --allow-governor."""
         return b.agent_op(id, op, args)
 
@@ -832,7 +1049,30 @@ def register(srv, backend: Backend) -> None:
         """Reject a comment draft."""
         return b.op(id, "opp_skip", id=opp_id)
 
+    # ---- the campaign: Pigeon runs the days, Claude writes the words ----
+    @tool
+    def campaign(id: int) -> dict:
+        """Where this account's campaign is: day, phase (warm up -> join the conversation -> outreach), today's quota and what's done, karma, and `to_write`: what YOU must write next (replies first, then today's comments, DMs and a post). Write each with the tool its `how` names; the next campaign session delivers it. Call this first when working on an account."""
+        return b.op(id, "campaign_show")
+
+    @tool
+    def campaign_set(id: int, schedule: list[dict] | None = None, reset_schedule: bool = False, restart: bool = False, day: int = 0,
+                     forget_today: bool = False, cadence: str = "", country: str = "", timezone: str = "") -> dict:
+        """Change the campaign. cadence: 'light', 'steady' or 'active' (same warm-up ramp; they differ in daily upvotes and comments), and the Pigeon app then starts one session a day at a random time in the waking hours of the account's country; 'off' stops that. country (two letters) or timezone: where the account is, if its browser hasn't shown it yet. schedule: your own phases, e.g. from the user's SOP: [{name, from_day, to_day, goal, quota: {browse_min, upvote, join, comment, post, dm}, dm_ramp, post_min_karma}] (clamped to safe ceilings). reset_schedule: back to the default. restart: day 1 again. day: put it on day N (an account that's already warm). forget_today: today's browsing, upvotes and joins start from zero, so another full session runs today (only when the user asks; DMs, comments and posts sent today still count)."""
+        return b.op(id, "campaign_set", schedule=schedule, reset_schedule=reset_schedule or None, restart=restart or None, day=day or None,
+                    forget_today=forget_today or None, cadence=cadence or None, country=country or None, timezone=timezone or None)
+
+    @tool
+    def reply_later(id: int, kind: str, target: str, text: str) -> dict:
+        """Save a reply you wrote for the campaign session to send: kind='engagement' (target = engagement id: a public reply under their comment) or kind='dm' (target = username of someone who answered our DM; read_conversation first)."""
+        return b.op(id, "reply_later", kind=kind, id=target, text=text)
+
     if b.send:
+        @tool
+        def campaign_start(id: int, minutes: float = 0) -> dict:
+            """Run one campaign session on this account now (the same as Start session in the Pigeon panel): it delivers what you wrote, as today's phase allows, then browses, reads, upvotes, joins and finds more for you to write. Start-then-poll like any job (agent_wait)."""
+            return b.job(id, "campaign", **({"minutes": minutes} if minutes else {}))
+
         @tool
         def send_lead(id: int, username: str) -> dict:
             """DM one approved lead now, through the agent (human-like cursor and typing, subject to the daily cap)."""

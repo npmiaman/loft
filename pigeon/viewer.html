@@ -280,7 +280,7 @@ function toUrl(s) {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^(about|data|file|view-source):/i.test(s)) return s;
   if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(s)) return "http://" + s;
   if (!/\s/.test(s) && /^[^/]+\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(s)) return "https://" + s;
-  return "https://duckduckgo.com/?q=" + encodeURIComponent(s);
+  return "https://www.google.com/search?q=" + encodeURIComponent(s);
 }
 V.toUrl = toUrl;
 $("urlf").addEventListener("submit", e => {

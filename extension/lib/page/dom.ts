@@ -1,4 +1,4 @@
-import { clamp, gauss, lognormal, rand, sleep } from './human';
+import { clamp, gauss, hasNative, lognormal, native, rand, sleep } from './human';
 import { persona, t, tempo } from './persona';
 
 /** querySelectorAll that also descends into open shadow roots (Reddit is built on web components). */
@@ -144,19 +144,25 @@ export async function typeInto(el: HTMLElement, text: string, kind: TypeKind = '
       d += lognormal(kind === 'comment' ? 1500 : 950, 0.55) * tempo(); // stops to think
     }
     await sleep(clamp(d, 20, 6000));
-    fire('keydown', ch === '\n' ? 'Enter' : ch);
-    insert(ch);
-    await sleep(clamp(lognormal(42, 0.35), 15, 140));
-    fire('keyup', ch === '\n' ? 'Enter' : ch);
+    const hold = clamp(lognormal(42, 0.35), 15, 140);
+    // a real key press when the browser can take one (a line break is Shift+Enter: Enter alone sends a chat message)
+    if (!(hasNative() && (await native({ t: 'key', key: ch === '\n' ? 'Shift+Enter' : ch, hold: Math.round(hold) })))) {
+      fire('keydown', ch === '\n' ? 'Enter' : ch);
+      insert(ch);
+      await sleep(hold);
+      fire('keyup', ch === '\n' ? 'Enter' : ch);
+    }
     prev = ch;
   };
 
   const backspaces = async (n: number) => {
     for (let j = 0; j < n; j++) {
       await sleep(clamp(lognormal(j === 0 ? 170 : 95, 0.35) * tempo() * (j === 0 ? 1 : 0.6), 35, 520));
+      const hold = clamp(lognormal(40, 0.3), 15, 120);
+      if (hasNative() && (await native({ t: 'key', key: 'Backspace', hold: Math.round(hold) }))) continue;
       fire('keydown', 'Backspace');
       erase();
-      await sleep(clamp(lognormal(40, 0.3), 15, 120));
+      await sleep(hold);
       fire('keyup', 'Backspace');
     }
   };

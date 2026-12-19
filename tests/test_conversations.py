@@ -169,3 +169,13 @@ def test_reply_comment_respects_a_pause_and_reports_failures(st):
     with pytest.raises(RuntimeError, match="Reply not posted"):
         Agent(bad, st, llm=None).reply_comment("t1_c9", "x")
     assert st.engagements[0]["status"] == "new" and st.get_daily()["paused_until"] > 0
+
+
+def test_open_only_opens_reddit_or_extension_pages():
+    from pigeon.agent.attach import PigeonHost
+    import tempfile, pathlib
+    h = PigeonHost(1, pathlib.Path(tempfile.mkdtemp()), None, llm_factory=lambda st: None)
+    assert h.h_open({"url": "https://example.com"})[0] == 400
+    assert h.h_open({"url": "file:///etc/passwd"})[0] == 400
+    assert h.h_open({"url": "https://www.reddit.com/r/saas/"})[0] == 409  # allowed, but no browser yet
+    assert h.h_open({"url": "moz-extension://abc/sidepanel.html"})[0] == 409

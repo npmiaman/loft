@@ -1,5 +1,6 @@
 // Pure helpers behind the side panel (lists, validation, first-run steps). No browser access: unit-tested.
 import type { Lead, LeadStatus, Product, Settings, Subreddit } from './types';
+import { hasBuiltinKey } from './llm-core';
 
 // ---- leads list
 export interface LeadView {
@@ -60,7 +61,8 @@ export interface Step {
 }
 export function setupSteps(s: Settings, product: Pick<Product, 'name'> | null, subs: Pick<Subreddit, 'enabled'>[], safetyConfirmed: boolean): Step[] {
   return [
-    { id: 'key', label: 'Add your DeepSeek API key', done: !!s.deepseekKey },
+    // Pigeon brings its own model key: then there's nothing to add here (a key of the person's own is optional, in Settings)
+    ...(hasBuiltinKey() ? [] : [{ id: 'key' as const, label: 'Add your DeepSeek API key', done: !!s.deepseekKey }]),
     { id: 'product', label: 'Describe your product', done: !!product },
     { id: 'subreddits', label: 'Pick subreddits', done: subs.some((x) => x.enabled) },
     { id: 'safety', label: 'Check safety limits and your Reddit username', done: safetyConfirmed && !!s.myUsername },

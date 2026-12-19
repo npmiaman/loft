@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from collections import deque
 from pathlib import Path
@@ -185,6 +186,8 @@ def make_app() -> FastAPI:
         if host not in ("127.0.0.1", "localhost"):
             return JSONResponse({"detail": "bad host"}, 403)
         path = request.url.path
+        if path.startswith("/ext/"):  # the Pigeon extension, from inside a Loft browser: its own narrow key, extension pages only
+            return await ext_gate(request, call_next)
         if path.startswith("/api/") and request.headers.get("x-pigeon") != "1" and request.headers.get("x-loft") != "1":  # x-loft: the old name
             return JSONResponse({"detail": "missing X-Pigeon header"}, 403)
         if path.startswith("/v1/"):
@@ -197,6 +200,35 @@ def make_app() -> FastAPI:
             return JSONResponse({"detail": e.detail}, e.status)
         except BadInput as e:
             return JSONResponse({"detail": str(e)}, 400)
+
+    seen_builds: dict[str, float] = {}
+
+    def ext_cors(origin: str) -> dict:
+        return {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Methods": "GET, POST",
+                "Access-Control-Allow-Headers": "Content-Type, X-Pigeon-Ext, X-Pigeon-Build", "Vary": "Origin"}
+
+    async def ext_gate(request: Request, call_next):
+        """/ext/* is for the extension's own pages (moz-extension:// or chrome-extension://) holding its key. A web page has neither."""
+        from . import extension
+        origin = request.headers.get("origin") or ""
+        if origin and not origin.startswith(("moz-extension://", "chrome-extension://")):
+            return JSONResponse({"detail": "not allowed"}, 403)
+        cors = ext_cors(origin) if origin else {}
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=cors)
+        k = request.headers.get("x-pigeon-ext") or ""
+        if not k or not secrets.compare_digest(k, extension.ext_token()):
+            return JSONResponse({"detail": "bad extension key: reinstall the Pigeon extension from Loft"}, 401, headers=cors)
+        build = (request.headers.get("x-pigeon-build") or "")[:80]
+        if build:  # which builds are running in open browsers (shown in the extension status, so an update can be seen landing)
+            seen_builds[build] = time.time()
+        try:
+            r = await call_next(request)
+        except PigeonError as e:
+            r = JSONResponse({"detail": e.detail}, e.status)
+        for h, v in cors.items():
+            r.headers[h] = v
+        return r
 
     def client() -> Client:
         c = Client(persist=True)
@@ -305,6 +337,22 @@ def make_app() -> FastAPI:
             p["reddit"] = {"signed_in": reddit_signed_in(engine.PROFILES / str(p["id"]) / "data"), "user": (users or {}).get(p["id"])}
         return ps
 
+    def home_ip_ok(pid: int) -> bool:
+        """True when the person chose to run this one account from this machine's own IP (settings.home_ip in its pigeon.json)."""
+        try:
+            from .agent import runner
+            data = json.loads(Path(runner.state_path(pid)).read_text())
+        except (OSError, ValueError):
+            return False
+        return (data.get("settings") or {}).get("home_ip") is True
+
+    def ensure_home_ip_free(pid: int, c: Client) -> None:
+        """A home-IP account may run only while no other browser is on the home IP, so two accounts never share it at once."""
+        for o in with_local(c.profiles(team(c))):
+            if o["id"] != pid and not o.get("proxy") and (o.get("live") or o.get("running_here")):
+                raise HTTPException(409, f"Profile {pid} runs on this machine's IP, and so does running profile {o['id']} "
+                                         f"({o.get('name', o['id'])}). Close that one first.")
+
     def ensure_unique_proxy(pid: int, c: Client, *, require_proxy: bool = False, unique_ip: bool = False) -> None:
         """Refuse to start a profile if it lacks a proxy (when required) or collides with another running browser's proxy/exit IP."""
         strict = unique_ip or os.environ.get("PIGEON_UNIQUE_IP") == "1"
@@ -347,6 +395,102 @@ def make_app() -> FastAPI:
                 if net.get("exit_ip_id") == target_ip_id:
                     raise HTTPException(409, f"Profile {pid} resolved to the same residential exit IP already used by running profile "
                                              f"{o['id']} ({o.get('name', o['id'])}). Each Camoufox instance requires a unique exit IP.")
+
+    # ------------------------------------------------------------ cadence: each account's daily session, started on time
+    def cadence_accounts() -> list[int]:
+        from . import engine
+        from .agent.state import STATE_NAME
+        out = []
+        for f in engine.PROFILES.glob(f"*/data/{STATE_NAME}"):
+            try:
+                if (json.loads(f.read_text()).get("campaign") or {}).get("cadence"):
+                    out.append(int(f.parent.parent.name))
+            except (ValueError, OSError):
+                continue
+        return out
+
+    def cadence_launch(pid: int) -> None:
+        if not browser_installed():
+            raise PigeonError(400, "the browser isn't installed yet")
+        # No proxy, no browser: Reddit never runs from this machine's IP, unless the person chose that for this one account
+        # (settings.home_ip, set by hand). Even then it must not share the home IP with another running browser.
+        if home_ip_ok(pid) and not client().profile(pid).get("proxy"):
+            ensure_home_ip_free(pid, client())
+        else:
+            ensure_unique_proxy(pid, client(), require_proxy=True)
+        jobs.start(f"run-{pid}", ["run", str(pid)])
+
+    def cadence_verify(pid: int) -> str | None:
+        """Why this account's browser must not run Reddit, or None when it is on the profile's own proxy with a measured exit IP.
+        The browser reports the proxy it was launched with (its session status) and the exit IP it measured at launch."""
+        from . import engine
+        px = (client().profile(pid) or {}).get("proxy")
+        if not px:
+            return "the profile has no proxy"
+        net = (control.request(pid, "GET", "/pigeon/status", timeout=10) or {}).get("network") or {}
+        if not net.get("proxied") or net.get("proxy_id") != engine.proxy_session_key(px, pid):
+            return "the browser isn't on this profile's proxy"
+        if not net.get("exit_ip_id"):
+            return "the browser's proxy has no verified exit IP"
+        return None
+
+    def cadence_job(pid: int) -> None:
+        control.request(pid, "POST", "/pigeon/op", {"op": "settings_set", "args": {"pairs": {"writer": "claude"}}}, timeout=20)
+        control.request(pid, "POST", "/pigeon/job", {"kind": "campaign", "args": {}}, timeout=20)
+
+    def cadence_share(pid: int, date: str, share: float) -> None:
+        control.request(pid, "POST", "/pigeon/op", {"op": "campaign_set", "args": {"phase_share": {"date": date, "share": share}}},
+                        timeout=20)
+
+    def cadence_peek(pid: int):
+        from .agent.rotate import peek_state
+        return peek_state(client(), pid)
+
+    # ------------------------------------------------------------ NestCRM calendar: published items, sent by each account's own browser
+    def calendar_verify(pid: int) -> str | None:
+        """Like cadence_verify, but an account chosen to run from this machine's IP (settings.home_ip) needs no proxy."""
+        if home_ip_ok(pid) and not (client().profile(pid) or {}).get("proxy"):
+            control.request(pid, "GET", "/pigeon/status", timeout=10)  # it answers: the session is up
+            return None
+        return cadence_verify(pid)
+
+    def calendar_job(pid: int, items: list) -> None:
+        control.request(pid, "POST", "/pigeon/job", {"kind": "calendar", "args": {"items": items}}, timeout=20)
+
+    _accounts_cache: dict = {}
+
+    def calendar_account_pid(username: str) -> int | None:
+        """The profile signed in as this Reddit account (the team's Pigeon accounts), read at most every 5 minutes."""
+        if time.time() - _accounts_cache.get("at", 0) > 300:
+            c = client()
+            _accounts_cache.update(at=time.time(), map={(a.get("username") or "").lower(): a["profile_id"]
+                                                        for a in c.pigeon_accounts(team(c))})
+        return _accounts_cache["map"].get(username.lower().removeprefix("u/"))
+
+    def make_calendar():
+        from . import calendar as _calendar
+        cfg = _calendar.config()
+        if not cfg["token"]:
+            print("calendar: no NestCRM token (NESTCRM_TOKEN or config.json nestcrm.token); the calendar is off")
+            return None
+        cal = _calendar.Calendar(path=_engine.HOME / "calendar-queue.json", fetch=_calendar.http_fetch(cfg),
+                                 report=_calendar.http_report(cfg), account_pid=calendar_account_pid,
+                                 country=lambda pid: _calendar.country_from_proxy((client().profile(pid) or {}).get("proxy")))
+        cal.recover()
+        return cal
+
+    def open_pids() -> set[int]:
+        from . import engine
+        return {int(d.name) for d in engine.PROFILES.iterdir() if d.name.isdigit() and control.is_live(int(d.name))} \
+            if engine.PROFILES.exists() else set()
+
+    from . import autostart, engine as _engine
+    app.state.autostart = autostart.AutoStart(
+        accounts=cadence_accounts, peek=cadence_peek, is_open=control.is_live, launch=cadence_launch, start_job=cadence_job,
+        set_share=cadence_share, verify=cadence_verify, open_pids=open_pids, calendar=make_calendar(),
+        calendar_job=calendar_job, calendar_verify=calendar_verify,
+        status=lambda pid: control.request(pid, "GET", "/pigeon/status", timeout=10), close=lambda pid: jobs.stop(f"run-{pid}"),
+        alive=lambda pid: jobs.alive(f"run-{pid}"), ledger=_engine.HOME / "cadence-runs.json")
 
     # ------------------------------------------------------------ UI
     @app.get("/", response_class=HTMLResponse)
@@ -521,19 +665,130 @@ def make_app() -> FastAPI:
         return extension.status()
 
     @app.post("/api/extension/install")
-    def ext_install():
+    def ext_install(request: Request):
         from . import extension
-        return extension.install()
+        return extension.install(app_url=f"http://{request.headers.get('host') or '127.0.0.1:4410'}")
+
+    # ---- the Pigeon extension's view of Loft: which profiles exist, and deleting old ones for good
+    @app.get("/ext/build")
+    def ext_build():
+        """The extension build installed now; a running copy that started with another one reloads itself."""
+        from . import extension
+        return {"build": extension.installed_build()}
+
+    @app.get("/ext/profiles")
+    def ext_profiles():
+        c = client()
+        return [{"id": p["id"], "name": p["name"], "open": bool(p.get("running")) or control.is_live(p["id"])} for p in c.profiles(team(c))]
+
+    # ---- the Session (as the Pigeon extension's): what Claude wrote and approved for this account, as cards to Send or Skip.
+    # Send asks this profile's own agent to do it (human-like cursor and typing, daily cap, shared limits, nobody twice), the same path
+    # Claude's send_lead / post_comment take: the extension never sends anything itself.
+    def _agent_view(st: dict) -> dict:
+        return {"state": st.get("state"), "job": st.get("job"), "last": st.get("last"), "error": st.get("error"),
+                "dms_today": (st.get("daily") or {}).get("count"), "cap": st.get("cap"), "username": st.get("username")}
+
+    def _live_or_409(pid: int) -> None:
+        if not control.is_live(pid):
+            raise HTTPException(409, "That profile's browser isn't open on this computer.")
+
+    @app.get("/ext/profiles/{pid}/cards")
+    def ext_cards(pid: int):
+        _live_or_409(pid)
+        op = lambda name, args=None: _session(pid, "POST", "/pigeon/op", {"op": name, "args": args or {}}, timeout=20)
+        leads = op("leads_list", {"status": "ready"}).get("leads") or []
+        opps = op("opps_list").get("opportunities") or []
+        cards = [{"id": f"dm:{l['username']}", "kind": "dm", "to": l["username"], "sub": l.get("subreddit") or "",
+                  "title": l.get("post_title") or "", "url": l.get("post_url") or "", "theirs": (l.get("snippet") or "")[:600],
+                  "text": l.get("message") or ""} for l in leads if (l.get("message") or "").strip()]
+        cards += [{"id": f"comment:{o['id']}", "kind": "comment", "to": o.get("author") or "", "sub": o.get("subreddit") or "",
+                   "title": o.get("title") or "", "url": o.get("post_url") or "", "theirs": (o.get("snippet") or "")[:600],  # their words only
+                   "text": o.get("draft") or ""} for o in opps if o.get("status") == "pending" and (o.get("draft") or "").strip()]
+        from . import engine
+        signed_in = reddit_signed_in(engine.PROFILES / str(pid) / "data")  # the profile's own cookie store: the truth Loft's account list shows
+        return {"cards": cards, "agent": _agent_view(_session(pid, "GET", "/pigeon/status", timeout=10)), "reddit": {"signed_in": signed_in}}
+
+    @app.get("/ext/profiles/{pid}/agent")
+    def ext_agent(pid: int):
+        _live_or_409(pid)
+        return _agent_view(_session(pid, "GET", "/pigeon/status", timeout=10))
+
+    def _card(cid: str) -> tuple[str, str]:
+        kind, _, key = cid.partition(":")
+        if kind not in ("dm", "comment") or not key:
+            raise HTTPException(400, "unknown card")
+        return kind, key
+
+    @app.post("/ext/profiles/{pid}/cards/{cid}/send")
+    def ext_send(pid: int, cid: str):
+        _live_or_409(pid)
+        kind, key = _card(cid)
+        job = {"kind": "send", "args": {"username": key}} if kind == "dm" else {"kind": "post", "args": {"id": key}}
+        return _session(pid, "POST", "/pigeon/job", job, timeout=20)
+
+    @app.post("/ext/profiles/{pid}/cards/{cid}/skip")
+    def ext_skip(pid: int, cid: str):
+        _live_or_409(pid)
+        kind, key = _card(cid)
+        op = {"op": "lead_skip", "args": {"username": key}} if kind == "dm" else {"op": "opp_skip", "args": {"id": key}}
+        return _session(pid, "POST", "/pigeon/op", op, timeout=20)
+
+    # ---- the campaign (Start session): Pigeon runs today's part of the schedule in this window; Claude writes the words.
+    @app.get("/ext/profiles/{pid}/campaign")
+    def ext_campaign(pid: int):
+        _live_or_409(pid)
+        out = _session(pid, "POST", "/pigeon/op", {"op": "campaign_show", "args": {}}, timeout=20)
+        words = out.get("to_write") or []
+        return {"campaign": out.get("campaign"), "to_write": [{"kind": w["kind"], "id": w.get("id") or "", "to": w.get("to") or "",
+                                                               "sub": w.get("subreddit") or ""} for w in words],
+                "agent": _agent_view(_session(pid, "GET", "/pigeon/status", timeout=10))}
+
+    @app.post("/ext/profiles/{pid}/campaign/start")
+    def ext_campaign_start(pid: int):
+        _live_or_409(pid)
+        # Claude writes on a campaign account: the session never writes a message of its own (same switch Claude's tools flip)
+        _session(pid, "POST", "/pigeon/op", {"op": "settings_set", "args": {"pairs": {"writer": "claude"}}}, timeout=20)
+        return _session(pid, "POST", "/pigeon/job", {"kind": "campaign", "args": {}}, timeout=20)
+
+    @app.post("/ext/profiles/{pid}/campaign/stop")
+    def ext_campaign_stop(pid: int):
+        _live_or_409(pid)
+        return _session(pid, "POST", "/pigeon/stop", {}, timeout=20)
+
+    @app.post("/ext/profiles/{pid}/delete")
+    def ext_delete(pid: int, body: Optional[dict] = None):
+        return delete_for_good(pid, str((body or {}).get("confirm") or ""))
+
+    def delete_for_good(pid: int, confirm: str) -> dict:
+        """Remove a profile from the team and wipe its session from this machine. Needs its exact name; never while it is open."""
+        import shutil
+        from . import engine
+        c = client()
+        prof = next((p for p in c.profiles(team(c)) if p["id"] == pid), None)
+        if prof is None:
+            raise HTTPException(404, f"No profile {pid}.")
+        if confirm.strip() != prof["name"]:
+            raise HTTPException(400, f"Type the profile's name ({prof['name']}) to delete it. This can't be undone.")
+        if prof.get("running") or control.is_live(pid):
+            raise HTTPException(409, f"{prof['name']} is open. Close its browser first, then delete it.")
+        c.delete_profile(pid)
+        folder = engine.PROFILES / str(pid)
+        wiped = folder.exists()
+        if wiped:
+            shutil.rmtree(folder)
+        return {"ok": True, "deleted": {"id": pid, "name": prof["name"]}, "wiped_local_session": wiped}
 
     @app.get("/v1/extension")
     def v1_ext_status():
         from . import extension
-        return extension.status()
+        now = time.time()
+        return extension.status() | {"build": extension.installed_build(),
+                                     "running_builds": {b: round(now - t) for b, t in seen_builds.items() if now - t < 180}}  # build: seconds since last seen
 
     @app.post("/v1/extension/install")
-    def v1_ext_install():
+    def v1_ext_install(request: Request):
         from . import extension
-        return extension.install()
+        return extension.install(app_url=f"http://{request.headers.get('host') or '127.0.0.1:4410'}")
 
     @app.post("/api/profiles")
     def create(body: NewProfile):
@@ -615,6 +870,10 @@ def make_app() -> FastAPI:
         else:
             msg = "Couldn't connect through this proxy. Check the host, port, username and password."
         return {"ok": False, "error": msg}
+
+    @app.post("/v1/proxy/test")
+    def v1_test_proxy(body: dict):
+        return test_proxy(body)
 
     @app.get("/api/profiles/{pid}/proxy")
     def get_proxy(pid: int):
@@ -960,7 +1219,9 @@ def serve(port: int = 4410, native: bool = True, open_browser: bool = True) -> N
     import uvicorn
     url = f"http://127.0.0.1:{port}"
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
-    server = uvicorn.Server(uvicorn.Config(make_app(), host="127.0.0.1", port=port, log_level="warning"))
+    app = make_app()
+    threading.Thread(target=app.state.autostart.run, daemon=True).start()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     if native:
         try:
             import webview  # pywebview: native window on macOS/Windows/Linux

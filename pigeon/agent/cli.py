@@ -20,8 +20,8 @@ def register(sub) -> None:
 
     def cmd(name, help, *args, headless=False):
         x = ps.add_parser(name, help=help)
-        if name not in ("config", "brain", "run-all", "team", "accounts"):
-            x.add_argument("id", type=int)
+        if name not in ("config", "brain", "run-all", "team", "accounts", "calendar"):
+            x.add_argument("id", metavar="PROFILE", help="profile name or id")
         for a in args:
             x.add_argument(*a[0], **a[1])
         if headless:
@@ -32,11 +32,14 @@ def register(sub) -> None:
     cmd("config", "DeepSeek key (stored in ~/.pigeon-app/pigeon.json, never synced)", A("--deepseek-key"),
         A("--model", choices=["deepseek-flash", "deepseek-v4-pro"]))
     cmd("status", "stats, today's cap, pauses, agent state")
+    cal = ps.add_parser("calendar", help="each profile's ramp-up calendar: every day, its date, phase and numbers, and which day it is today")
+    cal.add_argument("ids", nargs="*", metavar="PROFILE", help="profile names or ids (default: every profile on this computer)")
+    cal.add_argument("--days", type=int, default=28, help="how many days to show at least (default 28)")
     # --- running the agent
     cmd("run", "open the profile's own browser and run a session (unattended)", A("--mode", choices=["full", "find", "dm"], default="find"),
         A("--minutes", type=float), A("--pace", type=float), headless=True)
     cmd("run-all", "run the agent across many accounts, ONE AT A TIME (each gets a full session, then the next)",
-        A("ids", nargs="*", type=int, metavar="ID", help="profile ids, in order (or use --all / --tag)"),
+        A("ids", nargs="*", metavar="PROFILE", help="profile names or ids, in order (or use --all / --tag)"),
         A("--all", action="store_true", help="every profile in the team you can run"), A("--tag", action="append", default=[]),
         A("--mode", choices=["full", "find", "dm"], default="full"), A("--minutes", type=float, help="per account"),
         A("--pace", type=float), A("--gap-min", type=float, default=30, help="seconds to wait between accounts (min)"),
@@ -93,7 +96,7 @@ def register(sub) -> None:
         A("--history", action="store_true", help="posts the agent has submitted"), headless=True)
     # --- the shared memory
     cmd("team", "the team's shared setup and limits: show | pull ID | publish ID | limits | accounts",
-        A("action", choices=["show", "pull", "publish", "limits", "accounts"]), A("id", nargs="?", type=int),
+        A("action", choices=["show", "pull", "publish", "limits", "accounts"]), A("id", nargs="?", metavar="PROFILE"),
         A("--force", action="store_true", help="pull: adopt even if not newer"),
         A("--dm-per-day", type=int, help="limits: max DMs per rolling 24h across ALL accounts (0 = no limit)"),
         A("--sub-dm-per-day", type=int, help="limits: max DMs per subreddit per 24h across all accounts (0 = no limit)"),
@@ -171,9 +174,38 @@ def _pairs(pairs: list[str]) -> dict:
     return out
 
 
+def _refs_to_ids(args, c, get_tid) -> None:
+    """Profile arguments may be names ("Titru1") or ids; `pigeon` main does this already, callers that come straight here get it too."""
+    from .. import names
+    one, many = getattr(args, "id", None), getattr(args, "ids", None)
+    profs = c.profiles(get_tid()) if c is not None and get_tid and names.needs_lookup(one, many) else []
+    try:
+        if one is not None:
+            args.id = names.resolve(one, profs)
+        if many:
+            args.ids = [names.resolve(x, profs) for x in many]
+    except names.NoSuchProfile as e:
+        raise SystemExit(str(e))
+
+
 def handle(args, c, get_tid=None) -> None:
+    _refs_to_ids(args, c, get_tid)
     cmd, pid = args.pcmd, getattr(args, "id", None)
 
+    if cmd == "calendar":  # reads each profile's saved state on this computer: no sign-in, no browser
+        from ..engine import PROFILES
+        from .campaign import calendar, describe_calendar
+        from .state import STATE_NAME, State
+        pids = args.ids or sorted(int(f.parent.parent.name) for f in PROFILES.glob(f"*/data/{STATE_NAME}"))
+        if not pids:
+            raise SystemExit("no profiles on this computer")
+        for pid in pids:
+            path = PROFILES / str(pid) / "data" / STATE_NAME
+            if not path.exists():
+                raise SystemExit(f"profile {pid}: no saved state on this computer")
+            print(f"\n== profile {pid}")
+            print(describe_calendar(calendar(State(path), horizon=args.days)))
+        return
     if cmd == "config":
         if args.deepseek_key is None and args.model is None:
             key, model = load_key()

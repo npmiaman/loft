@@ -2,6 +2,7 @@
 import io
 import json
 import random
+import sys
 import threading
 import time
 import zipfile
@@ -22,6 +23,10 @@ def _no_real_sessions(tmp_path, monkeypatch):
     one of them look busy, and the rotation would correctly skip it."""
     import pigeon.control as control
     monkeypatch.setattr(control, "PROFILES", tmp_path / "no-sessions")
+    # NOW/TODAY are read when a test runs, not when the module was imported: a long run crossing midnight would otherwise see yesterday
+    me = sys.modules[__name__]
+    monkeypatch.setattr(me, "NOW", time.time())
+    monkeypatch.setattr(me, "TODAY", time.strftime("%Y-%m-%d", time.localtime(me.NOW)))
 
 NOW = time.time()
 TODAY = time.strftime("%Y-%m-%d", time.localtime(NOW))

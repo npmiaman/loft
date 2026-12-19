@@ -17,7 +17,7 @@ from typing import Callable
 
 from ..client import Client, PigeonError
 from ..engine import PROFILES, LocalProfile, expand_proxy_placeholders
-from . import governor
+from . import cadence, governor
 from .state import DEFAULT_SETTINGS, STATE_NAME
 
 
@@ -54,10 +54,11 @@ def skip_reason(mode: str, raw: dict | None, now: float | None = None, at: datet
         if not any(l["status"] in ("ready", "queued") for l in raw.get("leads", {}).values()):
             return "no leads waiting"
         d = raw.get("daily") or {}
-        count = d.get("count", 0) if d.get("date") == time.strftime("%Y-%m-%d", time.localtime(now)) else 0
+        camp = raw.get("campaign") or {}
+        count = d.get("count", 0) if d.get("date") == cadence.date_of(camp, now) else 0
         if d.get("paused_until", 0) > now:
             return f"paused until {time.strftime('%H:%M', time.localtime(d['paused_until']))}"
-        if not governor.in_active_hours(s, at):
+        if not governor.in_active_hours(s, at or cadence.wall(camp, now)):
             return f"outside active hours ({s['active_start']}:00-{s['active_end']}:00)"
         if count >= governor.effective_cap(s, now):
             return "daily cap reached"

@@ -190,3 +190,37 @@ def test_status_says_whether_the_extension_is_required(app, monkeypatch):
     monkeypatch.setenv("PIGEON_EXTENSION_GATE", "off")
     st = app.get("/api/extension").json()
     assert st["required"] is False and st["installed"] is False  # the truth about the install, plus "nothing is blocked on it"
+
+
+class EntryPage:
+    """A page that records where it is sent. Its search box and results are absent, so entry can only fail: the test is what it tried."""
+    def __init__(self):
+        self.url, self.gotos = "about:blank", []
+
+    def goto(self, url, **kw):
+        self.gotos.append(url)
+        self.url = url
+
+    def evaluate(self, *a, **kw):
+        return None
+
+    def query_selector(self, sel):
+        return None
+
+
+def test_reddit_is_reached_by_a_search_and_never_opened_directly():
+    from pigeon.reddit_only import ENTRY_SEARCH, enter_reddit, open_start
+    page = EntryPage()
+    assert enter_reddit(page, sleep=lambda s: None) is False  # no search box in this fake: nothing reached Reddit
+    assert page.gotos == [ENTRY_SEARCH]  # the only address typed in was the search page
+    page = EntryPage()
+    open_start(page, "https://www.reddit.com/r/saas/", sleep=lambda s: None)
+    assert page.gotos == [ENTRY_SEARCH] and not any("reddit.com" in g for g in page.gotos)
+
+
+def test_the_search_page_is_allowed_and_other_sites_are_not():
+    from pigeon.reddit_only import allowed_navigation
+    assert allowed_navigation("https://www.google.com/") and allowed_navigation("https://www.google.com/search?q=reddit.com")
+    assert allowed_navigation("https://www.google.co.in/search?q=reddit.com")  # Google's country versions
+    assert not allowed_navigation("http://www.google.com/") and not allowed_navigation("https://google.com.evil.example/")
+    assert not allowed_navigation("https://duckduckgo.com/") and not allowed_navigation("https://bing.com/")

@@ -283,3 +283,9 @@ header .sp{flex:0}
 .at-i{padding:7px 10px;gap:12px}
 .at-i .an{flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .at-i .ad{flex:1;text-align:right;opacity:.45;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl}
+
+/* a step that failed and was then redone successfully in the same turn: shown, but not as a failure */
+.card.tline.error.recovered::before{background:var(--vscode-descriptionForeground,#888);opacity:.6}
+.card.tline.error.recovered .st{opacity:1;display:inline-flex;align-items:center}
+.card.tline.error.recovered .st::before{content:"";width:6px;height:6px;border-radius:50%;background:#c74e39}
+.card.error.recovered{border-left-color:var(--vscode-panel-border)}

@@ -10,8 +10,10 @@ It runs your installed `claude` CLI (so it uses your existing Claude login) with
 - Claude starts with `playbooks` for any multi-step job, checks the proxy (`proxy_check`) before working on a profile, and checks `shared_limits` before a batch.
 
 ## Install (dev)
+`node scripts/install-local.mjs` copies this folder into VS Code in place. An open Pigeon panel notices new UI files within a few seconds and re-renders by itself (chats and a running Claude carry on); if the background code changed too, it asks once to reload the window.
+
 ```bash
-ln -s "$PWD" ~/.vscode/extensions/pigeon.pigeon-vscode-0.7.0   # then: Developer: Reload Window
+ln -s "$PWD" ~/.vscode/extensions/pigeon.pigeon-vscode-0.7.3   # then: Developer: Reload Window
 # or: open this folder in VS Code and press F5 (Extension Development Host)
 ```
 Open with **Cmd+Alt+P** (editor, beside Claude Code) or the 🕊 activity-bar icon (sidebar). Both show the same session. The Loft app has to be running: `pigeon app --no-window`.

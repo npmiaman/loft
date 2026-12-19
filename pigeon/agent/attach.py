@@ -44,6 +44,7 @@ class PigeonHost:
         self.since: float | None = None
         self.last: dict | None = None
         self.bridge: Bridge | None = None
+        self.close_requested = False  # today's campaign work is done: the session closes this browser
         self.should_stop: Callable[[], bool] = lambda: False  # Ctrl+C / `pigeon stop` on the session: ends a running job too
 
     def tick_for(self, bridge: Bridge) -> Callable[[], None]:
@@ -61,6 +62,26 @@ class PigeonHost:
         ctl.route("POST", "/pigeon/start", lambda b: self.h_job({"kind": "run", "args": {"mode": b.get("mode", "find"),
                                                                                          "minutes": b.get("minutes"), "pace": b.get("pace")}}))
         ctl.route("POST", "/pigeon/stop", self.h_stop)
+        ctl.route("POST", "/pigeon/open", self.h_open)
+
+    def h_open(self, body) -> tuple[int, dict]:
+        """Open a page in this browser's one tab (never a new tab or window), in front: a Reddit page, or an extension's own page (the
+        Pigeon panel). Nothing else, the same rule as the Reddit-only guard."""
+        from ..reddit_only import is_reddit_url
+        url = str((body or {}).get("url") or "")
+        if not (is_reddit_url(url) or url.startswith("moz-extension://")):
+            return 400, {"detail": "Only Reddit pages and the browser's own extension pages can be opened."}
+        ctx = getattr(self, "_context", None)
+        if ctx is None:
+            return 409, {"detail": "The browser isn't ready yet; try again in a moment."}
+
+        def go():
+            pages = [p for p in ctx.pages if not p.is_closed()]
+            page = pages[0] if pages else ctx.new_page()
+            page.goto(url, wait_until="commit")  # extension pages never report a load to Playwright: waiting for one timed out (and a retry opened another tab)
+            page.bring_to_front()
+            return {"ok": True, "url": page.url}
+        return 200, self.call(go, 60)
 
     # ---- hand-over to the session thread -------------------------------------------------------
     def call(self, fn: Callable, timeout: float = 120.0):
@@ -172,20 +193,28 @@ class PigeonHost:
             return tabs[-1]
         raise RuntimeError("No Reddit tab is open in this session. Open one, or pass a URL to scan.")
 
+    @staticmethod
+    def work_page(context):
+        """The browser's one tab, on Reddit. Opened only if the browser somehow has none."""
+        pages = [p for p in context.pages if not p.is_closed()]
+        tab = next((p for p in pages if "reddit.com" in p.url), None) or (pages[0] if pages else context.new_page())
+        if "reddit.com" not in tab.url:
+            tab.goto("https://www.reddit.com/", wait_until="domcontentloaded", timeout=45_000)
+        return tab
+
     def pump(self, context) -> None:
         """Called every few hundred ms by the session loop."""
+        self._context = context
         self.service()
         try:
             kind, args = self.jobs.get_nowait()
         except queue.Empty:
             return
-        page, own = None, True
+        page, own = None, False
         try:
-            if kind == "scan" and not args.get("url"):
-                page, own = self._reddit_tab(context), False  # the tab you are looking at
-            else:
-                page = context.new_page()
-                page.goto("https://www.reddit.com/", wait_until="domcontentloaded", timeout=45_000)
+            # One window, one tab (founder): every job works in the tab that is already open, where the person and their Pigeon panel
+            # are, and never opens a page of its own. A tab that isn't on Reddit is brought there first.
+            page = self.work_page(context)
             bridge = Bridge(page, args["pace"] if args.get("pace") is not None else self.st.settings["pace"])
             bridge.on_tick = self.tick_for(bridge)
             with self.lock:
@@ -194,9 +223,13 @@ class PigeonHost:
                 self.bridge = bridge
             agent = Agent(bridge, self.st, self.llm_factory(self.st), self.central, diag_dir=self.home / str(self.pid) / "diagnostics")
             out = ops.run_browser_op(agent, kind, args)
-            self.last = dict(kind=kind, ok=True, out=out.get("out", ""), at=time.time())
+            self.last = dict(kind=kind, ok=True, out=out.get("out", ""), at=time.time(), stopped=bool(getattr(agent, "stopped", False)),
+                             **({"facts": out["facts"]} if kind == "sub_facts" and "facts" in out else {}),
+                             **({"results": out["results"]} if kind == "calendar" else {}))  # research comes back whole
+            if getattr(agent, "day_done", False):
+                self.close_requested = True  # the session loop closes the browser (and syncs the profile)
         except Stop:
-            self.last = dict(kind=kind, ok=False, error="stopped", at=time.time())
+            self.last = dict(kind=kind, ok=False, error="stopped", at=time.time(), stopped=True)
         except Exception as e:
             self.last = dict(kind=kind, ok=False, error=str(e), at=time.time())
             self.st.log("error", f"Agent {kind}: {e}")

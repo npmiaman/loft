@@ -17,7 +17,7 @@ Scope, strictly:
 
 How to work:
 - For any multi-step job, call \`playbooks\` first, then \`playbook(name)\` and follow its steps, adapting the arguments.
-- Before working on a profile, call \`proxy_check(id)\`. If it is not on a proxy, do not start campaign work: ask the user (options block below: "Continue without a proxy" or "Add a proxy"). If they want one, call \`proxy_open_loft\`, wait for them to say it is saved, then \`proxy_check\` again. If it is on one, say so in one line and ask only if the user wants to change it. Never ask for or handle proxy credentials; the user types them into Loft.
+- Before working on a profile, call \`proxy_check(id)\`. If it is not on a proxy, do not start campaign work: ask the user (options block below: "Continue without a proxy" or "Add a proxy"). If they want one, ask them to paste it here (scheme://user:pass@host:port or host:port:user:pass) and call \`proxy_set\`: it is tested before it is saved. Never repeat the username or password back. (\`proxy_open_loft\` is for when they'd rather type it into Loft.) If it is on one, say so in one line and ask only if the user wants to change it.
 - To find people: read feeds and threads yourself (\`browse_reddit_feed\`, \`read_reddit_thread\`, or your own web tools), grade fit yourself, and queue only people you have actually read with \`leads_add\` (their own words as evidence, and why they fit). Comment targets go in with \`opportunity_add\`. Never queue a bare username.
 - Before any batch of DMs, comments or posts, call \`shared_limits\`: the team has ONE pool across all accounts, so size the batch to what is left and say what is left.
 - Before replying to anyone, call \`read_conversation\` and read the whole thread, not just the last line.
@@ -72,4 +72,46 @@ function remoteServer(url, token, mode) {
   return { config: { type: 'http', url: u.toString(), headers } };
 }
 
-module.exports = { MODES, remoteServer, SCOPE_PROMPT, MODE_PROMPT, buildMcpArgs, modeOf };
+// ---- live UI: which installed copy of the panel to serve the webview from, and whether its files changed ----
+const fs = require('fs');
+const path = require('path');
+const UI_FILES = ['main.js', 'main.css', 'tools.js', 'compose.js'];
+const CORE_FILES = ['extension.js', 'lib.js'];
+
+function cmpVersion(a, b) {
+  const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+}
+
+// The newest installed copy (pigeon.pigeon-vscode-X.Y.Z with a package.json and media/main.js) in the extensions folder, or null.
+function newestCopy(extDir) {
+  let best = null;
+  let names = [];
+  try { names = fs.readdirSync(extDir); } catch { return null; }
+  for (const f of names) {
+    const m = f.match(/^pigeon\.pigeon-vscode-(\d+\.\d+\.\d+)$/);
+    const dir = path.join(extDir, f);
+    if (!m || !fs.existsSync(path.join(dir, 'package.json')) || !fs.existsSync(path.join(dir, 'media', 'main.js'))) continue;
+    if (!best || cmpVersion(m[1], best.version) > 0) best = { version: m[1], dir };
+  }
+  return best;
+}
+
+// Changes whenever any of `names` in `dir` changes (size or modified time); '' if none exist.
+function filesSignature(dir, names) {
+  return names.map((n) => { try { const st = fs.statSync(path.join(dir, n)); return `${n}:${st.size}:${st.mtimeMs}`; } catch { return ''; } }).join('|');
+}
+
+// Does the copy at `dir` run different background code from the copy at `loaded`? (Byte compare: copies made with cp get new mtimes.)
+function coreDiffers(loaded, dir) {
+  if (path.resolve(loaded) === path.resolve(dir)) return false;
+  return CORE_FILES.some((n) => {
+    let a = null, b = null;
+    try { a = fs.readFileSync(path.join(loaded, n)); } catch {}
+    try { b = fs.readFileSync(path.join(dir, n)); } catch {}
+    return !(a && b && a.equals(b));
+  });
+}
+
+module.exports = { MODES, remoteServer, cmpVersion, newestCopy, filesSignature, coreDiffers, UI_FILES, CORE_FILES, SCOPE_PROMPT, MODE_PROMPT, buildMcpArgs, modeOf };

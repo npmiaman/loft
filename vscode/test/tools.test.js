@@ -100,3 +100,19 @@ test('a hosted server: https and a token are required, Drafts and Plan make the 
   assert.match(L.remoteServer('https://mcp.example.com/mcp', '  ', 'sends').error, /Set Remote Token/);
   assert.ok(!JSON.stringify(L.remoteServer('https://mcp.example.com/mcp', '', 'sends')).includes('Bearer'));
 });
+
+test('a pasted proxy shows only its host on the card: never the username or password', () => {
+  const secret = 's3cr3t';
+  for (const p of [`http://u7:${secret}@gw.example:8000`, `socks5://u7:${secret}@gw.example:1080`, `gw.example:8000:u7:${secret}`, 'gw.example:3128']) {
+    assert.equal(T.proxyHost(p), 'gw.example', p);
+    const shown = JSON.stringify(T.safeInput('mcp__pigeon__proxy_set', { id: 2, proxy: p }));
+    assert.ok(!shown.includes(secret) && !shown.includes('u7'), shown);
+    assert.equal(T.arg('mcp__pigeon__proxy_set', { id: 2, proxy: p }), 'gw.example');
+  }
+  assert.equal(T.present('mcp__pigeon__proxy_set', { id: 2, proxy: '' }).title, 'Removing the proxy from profile 2');
+  assert.deepEqual(T.safeInput('mcp__pigeon__profiles', { a: 1 }), { a: 1 }, 'other tools unchanged');
+});
+
+test('the panel tells Claude to take the proxy in the chat', () => {
+  assert.ok(L.SCOPE_PROMPT.includes('proxy_set') && !/Never ask for or handle proxy credentials/.test(L.SCOPE_PROMPT));
+});

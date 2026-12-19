@@ -25,6 +25,28 @@ class Bridge:
         self._shim = (ASSETS / "shim.js").read_text(encoding="utf-8")
         self._script = (ASSETS / "reddit.js").read_text(encoding="utf-8")
 
+    def follow_through(self, seconds: float) -> None:
+        """Wait like nap(), but keep doing the page's real input meanwhile. A command that leaves the page (open a link, a suggestion,
+        the back arrow) answers first and clicks after: that click is queued in the page after the command has returned, and without
+        this nobody would ever do it (the page sat there and we fell back to typing the address)."""
+        end = time.time() + seconds
+        while True:
+            ops = []
+            try:
+                ops = self.page.evaluate("() => { const p = window.__pigeon; return p && p.drain ? p.drain() : []; }") or []
+            except Exception:
+                pass  # mid-navigation: nothing to do on a page that's going away
+            if ops:
+                res = [self._input(o["id"], o["op"]) for o in ops]
+                try:
+                    self.page.evaluate(self._DONE, res)
+                except Exception:
+                    pass  # the click navigated: the page that asked is gone, which is the point
+            left = end - time.time()
+            if left <= 0:
+                return
+            self.nap(min(left, 0.03 if ops else 0.1))
+
     def nap(self, seconds: float) -> None:
         """Sleep, while letting Playwright process browser events (URL changes, route callbacks, closes). Plain
         time.sleep() doesn't: with the sync API, `page.url` goes stale and navigations can stall until the next call."""
@@ -110,11 +132,13 @@ class Bridge:
 
     # ---- commands --------------------------------------------------------------------------
     # Retrying after a lost page context is only safe for commands that don't act on Reddit.
-    IDEMPOTENT = {"ping", "hud", "browse", "readPost", "clickLink", "scanPage", "scanInbox", "idleClick", "moveCursor", "url"}
+    IDEMPOTENT = {"ping", "hud", "browse", "readPost", "clickLink", "scanPage", "scanInbox", "idleClick", "moveCursor", "url", "searchResults"}
     _START = """([id, c]) => { const r = (window.__pigeonRes = window.__pigeonRes || {});
         window.__pigeon.send(Object.assign({target: 'page'}, c)).then(v => { r[id] = {v: v === undefined ? null : v}; },
                                                                        e => { r[id] = {e: String(e)}; }); }"""
-    _POLL = """id => { const x = window.__pigeonRes && window.__pigeonRes[id]; if (x) delete window.__pigeonRes[id]; return x || null; }"""
+    _POLL = """id => { const x = window.__pigeonRes && window.__pigeonRes[id]; if (x) delete window.__pigeonRes[id];
+        const p = window.__pigeon; return {r: x || null, q: p && p.drain ? p.drain() : []}; }"""
+    _DONE = """res => window.__pigeon && window.__pigeon.done && window.__pigeon.done(res)"""
 
     def cmd(self, c: dict, timeout: float = 180.0) -> Any:
         attempts = 3 if c.get("cmd") in self.IDEMPOTENT else 1
@@ -139,10 +163,15 @@ class Bridge:
         end = time.time() + timeout
         aborted_at: float | None = None
         last_page_poll = 0.0
+        busy_until = 0.0
         while True:
             if self.on_tick:
                 self.on_tick()
-            r = self.page.evaluate(self._POLL, cid)
+            polled = self.page.evaluate(self._POLL, cid)
+            r, ops = polled.get("r"), polled.get("q") or []
+            if ops:  # the page asked for real input: do it now, tell it, and look again straight away
+                self.page.evaluate(self._DONE, [self._input(o["id"], o["op"]) for o in ops])
+                busy_until = time.time() + 1.5
             if r is not None:
                 if "e" in r:
                     raise RuntimeError(r["e"])
@@ -165,7 +194,54 @@ class Bridge:
             if now > end:
                 self.page.evaluate("() => window.__pigeon.send({target:'page',cmd:'abort'})")
                 raise TimeoutError(f"timed out: {c.get('cmd')}")
-            self.nap(0.25)
+            if not ops:
+                self.nap(0.03 if now < busy_until else 0.12)  # quick while input is flowing, so a move or a key never waits on a poll
+
+    # ---- real input ------------------------------------------------------------------------
+    NAMED_KEYS = {"Backspace", "Enter", "Tab", "Shift+Enter", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"}
+
+    def _paced(self, steps, act) -> None:
+        """Run act(*step) for each step on the page's own clock (each step's last value is ms since the previous one)."""
+        t0, due = time.perf_counter(), 0.0
+        for st in steps:
+            if self.stop_flag:
+                raise Stop()
+            due += st[-1] / 1000
+            lag = t0 + due - time.perf_counter()
+            if lag > 0:
+                time.sleep(lag)
+            act(*st[:-1])
+
+    def _input(self, oid: int, op: dict) -> dict:
+        """One piece of real input the content script asked for, done with the browser's own mouse and keyboard: the page receives
+        trusted events (isTrusted) and scrolls from real wheel events. Coordinates are the page's (CSS pixels, viewport)."""
+        m, kb = self.page.mouse, self.page.keyboard
+        try:
+            t = op.get("t")
+            if t == "path":
+                self._paced(op["pts"], lambda x, y: m.move(float(x), float(y)))
+            elif t == "wheel":
+                self._paced(op["steps"], lambda dy: m.wheel(0, float(dy)))
+            elif t == "click":
+                m.move(float(op["x"]), float(op["y"]))
+                m.down()
+                time.sleep(max(0.02, min(0.4, op.get("hold", 90) / 1000)))
+                m.up()
+            elif t == "key":
+                key, hold = str(op["key"]), max(0.01, min(0.3, op.get("hold", 40) / 1000))
+                if key == "Shift+Enter":
+                    kb.down("Shift"); kb.down("Enter"); time.sleep(hold); kb.up("Enter"); kb.up("Shift")
+                elif key in self.NAMED_KEYS or (len(key) == 1 and key.isascii() and key.isprintable()):
+                    kb.down(key); time.sleep(hold); kb.up(key)
+                else:  # a character no key on the keyboard makes (emoji, curly quotes): it goes in as text, like an IME would
+                    kb.insert_text(key)
+            else:
+                return {"id": oid, "ok": False, "error": f"unknown input {t!r}"}
+            return {"id": oid, "ok": True}
+        except Stop:
+            return {"id": oid, "ok": False, "error": "stopped"}
+        except Exception as e:
+            return {"id": oid, "ok": False, "error": str(e)[:200]}
 
     def hud(self, text: str) -> None:
         try:
@@ -192,9 +268,109 @@ class Bridge:
                     self.ready()
                     self.wait(clamp(lognormal(1.5, 0.4), 0.7, 5.0))
                     return True
-                self.nap(0.4)
+                self.follow_through(0.3)
         self.navigate(fallback_url)
         return False
+
+    # ---- getting around like a person: links, the search bar, the back arrow; the address bar only as a last resort ----------------
+    def _path(self) -> str:
+        return re.sub(r"^https?://[^/]+", "", self.page.url).split("?")[0].split("#")[0].rstrip("/").lower()
+
+    def _arrive(self, ok, timeout: float = 12.0) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            self.check()
+            if ok():
+                self.ready()
+                self.wait(clamp(lognormal(1.5, 0.4), 0.7, 5.0))
+                return True
+            self.follow_through(0.3)
+        return False
+
+    def open_sub(self, name: str) -> str:
+        """Go to r/<name> the way a person would (founder: "click the search bar and search itself"): a link to it that's on screen
+        (the left nav's communities) some of the time, otherwise the search bar (type the name, pick it from the suggestions, or press
+        Enter and pick it from the results). Only if all of that fails, the address. Returns how it got there."""
+        want = f"/r/{name}".lower()
+        here = lambda: self._path() == want
+        if here():
+            return "here"
+        prefs = ["link", "search"] if random.random() < 0.45 else ["search"]
+        for prefer in prefs:
+            try:
+                r = self.cmd({"cmd": "openSub", "name": name, "prefer": prefer}, 60) or {}
+            except Stop:
+                raise
+            except Exception:
+                r = {}
+            if not r.get("ok"):
+                continue
+            if r.get("how") == "enter":  # searched: pick the community from the results page
+                if self._arrive(lambda: "/search" in self._path() or here(), 15) and not here():
+                    try:
+                        r = self.cmd({"cmd": "openSub", "name": name, "prefer": "results"}, 30) or {}
+                    except Stop:
+                        raise
+                    except Exception:
+                        r = {}
+                    if r.get("ok") and self._arrive(here):
+                        return "search results"
+                break
+            if self._arrive(here):
+                return r.get("how") or prefer
+        self.navigate(f"https://www.reddit.com/r/{name}/")
+        return "address"
+
+    def sort_feed(self, sort: str = "rising") -> bool:
+        """Sort this feed (Rising, New...) through Reddit's own "Sort by" menu. False if it couldn't: the feed stays as it is."""
+        try:
+            r = self.cmd({"cmd": "sortFeed", "sort": sort}, 30) or {}
+        except Stop:
+            raise
+        except Exception:
+            return False
+        if r.get("already"):
+            return True
+        return bool(r.get("ok")) and self._arrive(lambda: self._path().endswith("/" + sort.lower()), 12)
+
+    def search(self, q: str, here: bool = False) -> list[dict]:
+        """Search Reddit for a topic through the search bar (here=True: only this community), and return the posts it lists."""
+        try:
+            r = self.cmd({"cmd": "searchFor", "q": q, "here": here}, 60) or {}
+        except Stop:
+            raise
+        except Exception:
+            return []
+        if not r.get("ok") or not self._arrive(lambda: "/search" in self._path(), 15):
+            return []
+        self.wait(clamp(lognormal(2.0, 0.4), 1.0, 5.0))  # the results fill in
+        try:
+            return (self.cmd({"cmd": "searchResults"}, 20) or {}).get("posts") or []
+        except Stop:
+            raise
+        except Exception:
+            return []
+
+    def back(self) -> str:
+        """Back to where we came from: Reddit's own back arrow if it's on screen, else the browser's back button."""
+        before = self.page.url
+        moved = lambda: self.page.url != before
+        try:
+            r = self.cmd({"cmd": "goBack"}, 10) or {}
+        except Stop:
+            raise
+        except Exception:
+            r = {}
+        if r.get("ok") and self._arrive(moved, 8):
+            return "arrow"
+        self.check()
+        try:
+            self.page.go_back(wait_until="domcontentloaded", timeout=30_000)
+        except Exception:
+            return "none"
+        if self._arrive(moved, 8):
+            return "browser"
+        return "none"
 
     def reddit_json(self, path: str) -> Any:
         """Same-origin fetch from the logged-in page (used for subreddit discovery)."""

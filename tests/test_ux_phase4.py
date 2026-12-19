@@ -195,7 +195,7 @@ def test_viewer_url_bar_searches_words(browser, runner):
         page.fill("#url", typed)
         page.press("#url", "Enter")
     wait_for(lambda: len(s.cmds_of("goto")) == 4)
-    assert [c["url"] for c in s.cmds_of("goto")] == ["https://duckduckgo.com/?q=cats", "https://example.com/a", "http://x.test/",
+    assert [c["url"] for c in s.cmds_of("goto")] == ["https://www.google.com/search?q=cats", "https://example.com/a", "http://x.test/",
                                                     "http://localhost:3000"]
     shot(page, "desktop-1280-running")
     ctx.close()

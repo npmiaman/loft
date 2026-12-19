@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .compat import default_dir, env
+from . import names
 from .client import Client, PigeonError, load_config, save_config
 from .reddit_only import NotReddit
 
@@ -25,9 +26,18 @@ def parse_proxy(url: str | None) -> dict | None:
     """http://user:pass@host:port | socks5://host:port -> Playwright proxy dict."""
     if not url:
         return None
-    u = urlsplit(url if "://" in url else "http://" + url)
-    if not u.hostname or not u.port:
-        raise BadInput(f"bad proxy {url!r}; use scheme://user:pass@host:port")
+    url = url.strip()
+    parts = url.split(":")
+    if "://" not in url and "@" not in url and len(parts) == 4:  # host:port:user:pass, the way many providers hand them out
+        from urllib.parse import quote
+        url = f"http://{quote(parts[2], safe='')}:{quote(parts[3], safe='')}@{parts[0]}:{parts[1]}"
+    try:
+        u = urlsplit(url if "://" in url else "http://" + url)
+        ok = bool(u.hostname and u.port)
+    except ValueError:
+        ok = False
+    if not ok:  # never repeat the value back: it may carry a password
+        raise BadInput("That proxy isn't in a form I can read. Use scheme://user:pass@host:port (http, https or socks5), or host:port:user:pass.")
     out = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
     if u.username:
         from urllib.parse import unquote
@@ -91,16 +101,37 @@ def _runner(c: Client, tid: int, name: str | None) -> dict:
     return rs[0]
 
 
+def _names_to_ids(args, c: Client, cfg: dict) -> None:
+    """Every profile argument may be a name ("Titru1") or an id: turn names into ids before any command runs."""
+    if args.cmd in ("team", "teams", "whoami", "join", "register", "login"):
+        return
+    one, many = getattr(args, "id", None), getattr(args, "ids", None)
+    if not names.needs_lookup(one, many):
+        args.id = None if one is None else names.resolve(one, [])
+        if many is not None:
+            args.ids = [names.resolve(x, []) for x in many]
+        return
+    profs = c.profiles(_team(c, cfg, getattr(args, "team", None)))
+    try:
+        if one is not None:
+            args.id = names.resolve(one, profs)
+        if many is not None:
+            args.ids = [names.resolve(x, profs) for x in many]
+    except names.NoSuchProfile as e:
+        raise SystemExit(str(e))
+
+
 def _print_profiles(ps: list) -> None:
     if not ps:
         print("no profiles")
         return
-    print(f"{'ID':>4}  {'NAME':24} {'OS':8} {'CANVAS':6} {'VER':>4}  {'ACCESS':6} {'PROXY':28} STATUS")
-    for p in ps:
+    # the name comes first: it's what every command takes (`pigeon run Titru1`). The id still works and stays at the end.
+    print(f"{'NAME':24} {'OS':8} {'CANVAS':6} {'VER':>4}  {'ACCESS':6} {'PROXY':28} {'ID':>4}  STATUS")
+    for p in sorted(ps, key=lambda p: p["name"].casefold()):
         run = f"running: {p['running']['by']} @ {p['running']['device']}" if p["running"] else ""
         proxy = (p["proxy"] or {}).get("server", "-")
-        print(f"{p['id']:>4}  {p['name'][:24]:24} {p['os']:8} {p.get('canvas', 'noise'):6} {p['version']:>4}  "
-              f"{p['access']:6} {proxy[:28]:28} {run}")
+        print(f"{p['name'][:24]:24} {p['os']:8} {p.get('canvas', 'noise'):6} {p['version']:>4}  "
+              f"{p['access']:6} {proxy[:28]:28} {p['id']:>4}  {run}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--tag", action="append", default=[])
     b.add_argument("--start-url", default="")
     e = sub.add_parser("edit")
-    e.add_argument("id", type=int)
+    e.add_argument("id", metavar="PROFILE", help="profile name or id")
     e.add_argument("--name")
     e.add_argument("--proxy")
     e.add_argument("--no-proxy", action="store_true")
@@ -178,33 +209,33 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--notes")
     e.add_argument("--canvas", choices=["noise", "real"])
     run = sub.add_parser("run", help="launch a profile; syncs back when you close it")
-    run.add_argument("id", type=int)
+    run.add_argument("id", metavar="PROFILE", help="profile name or id")
     run.add_argument("--headless", action="store_true")
     run.add_argument("--url", default=None, help="open this page instead of the profile's start page")
     ex = sub.add_parser("exec", help="run a Python automation script against a profile (gets `context`)")
-    ex.add_argument("id", type=int)
+    ex.add_argument("id", metavar="PROFILE", help="profile name or id")
     ex.add_argument("script")
     ex.add_argument("--headless", action="store_true")
     sh = sub.add_parser("share")
-    sh.add_argument("id", type=int)
+    sh.add_argument("id", metavar="PROFILE", help="profile name or id")
     sh.add_argument("email")
     sh.add_argument("--level", default="run", choices=["run", "edit"])
     us = sub.add_parser("unshare")
-    us.add_argument("id", type=int)
+    us.add_argument("id", metavar="PROFILE", help="profile name or id")
     us.add_argument("email")
     ul = sub.add_parser("unlock", help="admin: force-release a stuck run lock")
-    ul.add_argument("id", type=int)
+    ul.add_argument("id", metavar="PROFILE", help="profile name or id")
     d = sub.add_parser("rm")
-    d.add_argument("id", type=int)
+    d.add_argument("id", metavar="PROFILE", help="profile name or id")
     v = sub.add_parser("versions")
-    v.add_argument("id", type=int)
+    v.add_argument("id", metavar="PROFILE", help="profile name or id")
 
     ck = sub.add_parser("cookies", help="cookies import ID FILE | cookies export ID [FILE]")
     ck.add_argument("action", choices=["import", "export"])
-    ck.add_argument("id", type=int)
+    ck.add_argument("id", metavar="PROFILE", help="profile name or id")
     ck.add_argument("file", nargs="?")
     xp = sub.add_parser("export", help="export a profile to a .pigeonprofile bundle")
-    xp.add_argument("id", type=int)
+    xp.add_argument("id", metavar="PROFILE", help="profile name or id")
     xp.add_argument("file")
     xp.add_argument("--no-passphrase", action="store_true", help="write it unencrypted (contains cookies!)")
     ip = sub.add_parser("import", help="import a .pigeonprofile bundle as a new profile")
@@ -237,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--self-signed", metavar="HOSTS")
     rn.add_argument("--insecure", action="store_true")
     cr = sub.add_parser("cloud", help="run a profile on a cloud runner and print the viewer link")
-    cr.add_argument("id", type=int)
+    cr.add_argument("id", metavar="PROFILE", help="profile name or id")
     cr.add_argument("--runner")
 
     sub.add_parser("rotate-key", help="admin: new team key, re-encrypt everything, re-key remaining members")
@@ -260,6 +291,17 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--app-url", default="http://127.0.0.1:4410/v1", help="local Loft /v1 URL (default http://127.0.0.1:4410/v1)")
     br.add_argument("--name", default=None, help="optional name for this browser node (defaults to hostname)")
     br.add_argument("--unique-ip", action="store_true", help="refuse to start a local browser if another active one shares its proxy or exit IP")
+    st = sub.add_parser("setup", help="set up Pigeon on this computer for your own Claude: browser, extension, sign-in check, and add it to Claude Code / Claude Desktop")
+    st.add_argument("--no-send", action="store_true", help="register Pigeon read-and-draft only (Claude can't send)")
+    st.add_argument("--skip-browser", action="store_true", help="don't download Camoufox now")
+    st.add_argument("--server", default="", help="your team's Pigeon server, e.g. https://pigeon.example.com (signs you in if you aren't)")
+    st.add_argument("--email", default="", help="your Pigeon account (the password is asked for, or read from PIGEON_PASSWORD)")
+    st.add_argument("--register", action="store_true", help="create the account instead of signing in (with --invite from your team)")
+    st.add_argument("--invite")
+    st.add_argument("--team", default="My team", help="name for your team if you don't have one yet (an invite already gives you one)")
+    cc = sub.add_parser("connect-claude", help="add Pigeon to Claude Code and Claude Desktop (local, stdio)")
+    cc.add_argument("--no-send", action="store_true")
+    cc.add_argument("--only", choices=["code", "desktop"])
     sub.add_parser("host-init", help="first-boot setup of a Loft that runs on a server: owner account, team, Pigeon extension (deploy/host)")
     sub.add_parser("fetch-browser", help="download the Camoufox browser (~1.3 GB)")
     from .agent.cli import register as register_pigeon
@@ -315,6 +357,15 @@ def main(argv=None) -> None:
         st = extension.install() if args.action == "install" else extension.status()
         print(f"Pigeon extension: {'installed v' + str(st['version']) + ' at ' + st['path'] if st['installed'] else 'NOT installed (run `pigeon extension install`)'}")
         return
+    if args.cmd == "setup":
+        from .connect import setup
+        sys.exit(setup(no_send=args.no_send, fetch_browser=not args.skip_browser, server=args.server, email=args.email,
+                       password=os.environ.get("PIGEON_PASSWORD", ""), register=args.register, invite=args.invite, team_name=args.team))
+    if args.cmd == "connect-claude":
+        from .connect import connect_claude
+        for line in connect_claude(no_send=args.no_send, code=args.only in (None, "code"), desktop=args.only in (None, "desktop")):
+            print(line)
+        return
     if args.cmd == "host-init":
         from .hosting import main as host_init
         sys.exit(host_init())
@@ -361,13 +412,14 @@ def main(argv=None) -> None:
         print(f"signed in to {server} as {args.email}")
         return
 
-    if args.cmd in ("agent", "pigeon") and args.pcmd == "config":  # the DeepSeek key lives on this machine only: no sign-in needed
-        from .agent.cli import handle
+    if args.cmd in ("agent", "pigeon") and args.pcmd in ("config", "calendar") and not names.needs_lookup(getattr(args, "ids", None)):
+        from .agent.cli import handle  # local only: no sign-in needed (a profile NAME needs the profile list, below)
         return handle(args, None)
 
     c = Client(persist=True)
     if not c.token:
         raise SystemExit("not signed in: `pigeon login EMAIL --server URL`")
+    _names_to_ids(args, c, cfg)
 
     if args.cmd == "whoami":
         me = c.me()

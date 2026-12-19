@@ -290,7 +290,8 @@ import { keyCheckMessage, parseNum, setupSteps, validateSettings, viewLeads } fr
   const tokenBlocks = css.match(/:root[^{]*\{[^}]*\}/g) ?? [];
   const outside = tokenBlocks.reduce((c, b) => c.replace(b, ''), css.replace(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{/, ''));
   assert.deepEqual(outside.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], 'raw hex colours only inside :root token blocks');
-  assert.ok(/prefers-color-scheme:\s*dark/.test(css), 'dark mode');
+  // One look by design (Pigeon's paper and ink, as the Pigeon extension): it says so, rather than half-supporting a dark scheme.
+  assert.ok(/prefers-color-scheme:\s*dark/.test(css) || /color-scheme:light/.test(css), 'dark mode, or one declared light look');
   for (const m of css.matchAll(/font(?:-size)?:\s*(?:\d+\s+)?([\d.]+)px/g)) assert.ok(Number(m[1]) >= 11, 'no text under 11px: ' + m[0]);
   assert.ok(/:focus-visible/.test(css), 'visible focus style');
   assert.match(css, /\.btn\.sm\{[^}]*min-height:28px/, 'small buttons are at least 28px tall');

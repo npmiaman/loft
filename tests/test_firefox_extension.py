@@ -68,6 +68,7 @@ def test_production_builds_have_no_test_bridge():
             assert "__pigeonTest" not in f.read_text(), f"the test bridge leaked into the {d} production build"
 
 
+@pytest.mark.slow
 def test_firefox_extension_runs_every_command(ff):
     p = ff
     p.goto("https://www.reddit.com/r/saas/")
@@ -100,6 +101,7 @@ def test_firefox_extension_runs_every_command(ff):
     assert p.errors == [], p.errors
 
 
+@pytest.mark.slow
 def test_firefox_extension_dm_submit_and_inbox(ff):
     p = ff
     msg = "Hey alex_dev, saw your post about first customers. I build a tool for that, curious how you do it today?"
@@ -144,3 +146,21 @@ def test_abort_stops_a_long_command_in_firefox(ff):
     r = page_global(p, "window.__r")
     assert r is not None and (r.get("aborted") or not r.get("ok")), r
     assert time.time() - t0 < 25  # not the 60 seconds the browse would have taken
+
+
+
+def test_who_am_i_is_asked_as_the_page_with_its_cookies(ff):
+    """The panel's "signed in as" comes from a request made as the Reddit page itself (Firefox's content.fetch), so Reddit sees an ordinary
+    same-origin request carrying the page's cookies, not one from an extension (which is what showed "Log in to Reddit" while signed in)."""
+    p = ff
+    heads = []
+    p.context.route("https://www.reddit.com/api/me.json**", lambda r: (heads.append(r.request.all_headers()), mock_reddit(r, p.seen))[1])
+    p.goto("https://www.reddit.com/r/saas/")
+    ready(p)
+    p.context.add_cookies([{"name": "reddit_session", "value": "test-session", "domain": ".reddit.com", "path": "/"}])
+    r = p.cmd({"cmd": "me"})
+    assert r == {"ok": True, "name": "mock_me"}, r
+    h = heads[-1]
+    assert "reddit_session=test-session" in h.get("cookie", ""), h
+    assert not h.get("origin", "").startswith("moz-extension"), h
+    assert h.get("sec-fetch-site") in ("same-origin", None), h

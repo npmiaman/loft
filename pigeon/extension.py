@@ -50,7 +50,27 @@ def status() -> dict:
             "can_install": bool(source()) or (REPO_EXT / "package.json").exists() and bool(shutil.which("npm"))}
 
 
-def install(build_if_missing: bool = True) -> dict:
+def installed_build() -> str:
+    """The build id of the extension installed right now ('' if none): what running copies compare themselves with."""
+    try:
+        return str(json.loads((home() / "loft.json").read_text()).get("build") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def ext_token() -> str:
+    """The extension's own key to Loft: it can only list and delete profiles (/ext/*), never what Loft's main API key can (cookies, runs,
+    starting browsers). Kept in Loft's config; written into the installed extension's loft.json, which web pages can't read."""
+    import secrets
+    from .client import load_config, save_config
+    cfg = load_config()
+    if not cfg.get("ext_token"):
+        cfg["ext_token"] = "pext_" + secrets.token_urlsafe(24)
+        save_config(cfg)
+    return cfg["ext_token"]
+
+
+def install(build_if_missing: bool = True, app_url: str | None = None) -> dict:
     src = source()
     if not src and build_if_missing and (REPO_EXT / "package.json").exists() and shutil.which("npm"):
         try:
@@ -68,7 +88,10 @@ def install(build_if_missing: bool = True) -> dict:
     (tmp / MARK).write_text(json.dumps({"at": time.time(), "from": str(src), "version": _manifest(tmp).get("version")}))
     # Tells the extension it is running inside a Loft profile (its pages read it with fetch(getURL('loft.json'))): there, the browser's traffic
     # rides the account's proxy, so it won't fetch the product website itself (the agent does that, direct). A store install has no such file.
-    (tmp / "loft.json").write_text(json.dumps({"loft": True}))
+    # It also says where Loft is and carries the extension's own narrow key (list and delete profiles only, see ext_token).
+    # "build" is new on every install: a running extension compares it with Loft's current one and reloads itself when they differ.
+    (tmp / "loft.json").write_text(json.dumps({"loft": True, "app": (app_url or os.environ.get("PIGEON_APP_URL") or "http://127.0.0.1:4410").rstrip("/"),
+                                               "token": ext_token(), "build": f"{_manifest(tmp).get('version')}-{int(time.time() * 1000)}"}))
     shutil.rmtree(dst, ignore_errors=True)
     tmp.replace(dst)
     return status()

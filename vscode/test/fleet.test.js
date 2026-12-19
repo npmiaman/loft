@@ -76,3 +76,34 @@ test('Stop All Agents detaches the agent of every running profile, and only thos
     assert.deepEqual(calls, ['agent detach 1', 'agent detach 3']);
   } finally { srv.close(); delete global.__pigeonCmd; }
 });
+
+test('liveUI: a UI change in the newest installed copy re-renders the panels by itself; no change, no reload', async () => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const ext = fs.mkdtempSync(path.join(os.tmpdir(), 'pigeon-live-'));
+  const mk = (v) => { const d = path.join(ext, `pigeon.pigeon-vscode-${v}`); fs.mkdirSync(path.join(d, 'media'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ version: v })); fs.writeFileSync(path.join(d, 'media', 'main.js'), '// a');
+    fs.copyFileSync(path.join(__dirname, '..', 'extension.js'), path.join(d, 'extension.js')); fs.copyFileSync(path.join(__dirname, '..', 'lib.js'), path.join(d, 'lib.js')); return d; };
+  const { version } = require('../package.json');
+  const loaded = mk(version);
+  const subs = [], reloads = [];
+  const realSetInterval = global.setInterval; let tick;
+  global.setInterval = (fn) => { tick = fn; return 0; };
+  try {
+    const ext_ = require('../extension.js');
+    ext_.liveUI({ extensionPath: loaded, subscriptions: subs }, { reloadWebviews: () => reloads.push(Date.now()) });
+    assert.equal(ext_.served().media, path.join(loaded, 'media'));
+    tick();
+    assert.equal(reloads.length, 0, 'nothing changed');
+    await new Promise((r) => setTimeout(r, 20));
+    fs.writeFileSync(path.join(loaded, 'media', 'main.js'), '// the failure dot, changed');
+    tick();
+    assert.equal(reloads.length, 1, 'changed in place: re-rendered once');
+    tick();
+    assert.equal(reloads.length, 1);
+    const [a, b, c] = version.split('.').map(Number);
+    const newer = mk(`${a}.${b}.${c + 1}`);
+    tick();
+    assert.equal(reloads.length, 2, 'a newer copy appeared: served from it');
+    assert.equal(ext_.served().media, path.join(newer, 'media'));
+  } finally { global.setInterval = realSetInterval; }
+});

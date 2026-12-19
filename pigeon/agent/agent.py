@@ -5,11 +5,13 @@ import random
 import re
 import time
 
-from . import brain, governor, ops
+from . import brain, cadence, campaign, governor, ops
 from .bridge import Bridge, Stop, clamp, lognormal
 from .central import CentralBrain, Unreachable
 from .llm import Llm
 from .state import State
+from .. import communities
+from ..reddit_only import enter_reddit, is_reddit_url
 
 REDDIT = "https://www.reddit.com"
 
@@ -50,6 +52,8 @@ class Agent:
         self.opp_drafts = 0
         self.fails = 0
         self.deferred: set[str] = set()  # leads parked this session by a per-subreddit team limit
+        self.upvote_limit: int | None = None  # a campaign session's: what today's quota leaves (else the per-session setting)
+        self.upvote_ok = True  # random upvotes come from the home feed only: False while reading a community's feed
 
     def record(self, action: str, detail: str = "") -> bool:
         return self.st.record_activity(action, detail, central=self.central)
@@ -131,8 +135,11 @@ class Agent:
         pool = sorted(on, key=lambda x: x.get("last_visited") or 0)[:4]
         return random.choices(pool, weights=[x["score"] + 10 for x in pool])[0]
 
-    def maybe_upvote(self, scope: str, permalink: str, author: str = "") -> None:
-        if not self.s["upvotes"] or self.upvotes >= self.s["max_upvotes_per_session"]:
+    def maybe_upvote(self, scope: str, permalink: str, author: str = "", commented: bool = False) -> None:
+        """One upvote, within today's random quota and only from the home feed. `commented`: the thread we just commented in gets
+        its upvote regardless, and it does not count toward the quota."""
+        limit = self.upvote_limit if self.upvote_limit is not None else self.s["max_upvotes_per_session"]
+        if not self.s["upvotes"] or (not commented and (not self.upvote_ok or self.upvotes >= limit)):
             return
         claim = None
         if self.central:  # one upvote per post/comment from the whole team (several accounts piling on looks like brigading)
@@ -147,8 +154,11 @@ class Agent:
             r = self.b.cmd({"cmd": "upvote", "scope": scope, "permalink": permalink}, 30)
             ok = bool(r and r.get("ok"))
             if ok and not r.get("already"):
-                self.upvotes += 1
-                self.st.bump("upvotes")
+                if not commented:
+                    self.upvotes += 1
+                    self.st.bump("upvotes")
+                    d = self.st.get_daily()
+                    d["upvotes"] = d.get("upvotes", 0) + 1  # today's, for the campaign's quota
                 self.record("action.upvote", f"{scope} {permalink}")
         finally:
             if claim:
@@ -180,7 +190,7 @@ class Agent:
         self.st.log("info", f"Browsing r/{name}")
         self.record("action.browse", f"r/{name}")
         self.b.hud(f"🕊 Browsing <b>r/{name}</b>")
-        self.b.click_nav(f"/r/{name}", f"{REDDIT}/r/{name}/")
+        self.b.open_sub(name)
         sub["last_visited"] = time.time()
         self.st.save()
 
@@ -220,11 +230,23 @@ class Agent:
             authors = {c["id"]: c["author"] for c in rp.get("comments") or []}
             for cid in [k for k, v in cr.items() if v.get("fit", 0) >= 80 and v.get("dm_ok")][:2]:
                 self.maybe_upvote("comment", cid, authors.get(cid, ""))
+            self._back_to_listing(last=p is ranked[-1][0])
+
+    def _back_to_listing(self, last: bool) -> None:
+        """Done with a post: back to the feed it came from (Reddit's back arrow, or the browser's), as a person does before opening the
+        next one, instead of jumping straight from post to post. After the last post of a visit, usually back as well."""
+        if last and random.random() < 0.3:
+            return
+        self.b.hud("🕊 Back to the feed")
+        how = self.b.back()
+        self.record("action.nav", f"back ({how})")
 
     def _browse_like_a_person(self, name: str, posts: list[dict]) -> None:
         """Warm-up behaviour without grading: open a couple of posts, read them for a human-length time, sometimes upvote.
         Nobody is queued and nothing is scored: finding is Claude's job (leads_add / opportunity_add)."""
-        for p in random.sample(posts, min(2, len(posts))):
+        picks = random.sample(posts, min(2, len(posts)))
+        self.upvote_ok = name == "home"
+        for i, p in enumerate(picks):
             self.b.check()
             self.b.hud(f"🕊 Reading <b>{p['title'][:40]}…</b>")
             self.b.click_nav(p["permalink"], REDDIT + p["permalink"])
@@ -232,6 +254,7 @@ class Agent:
             self.record("action.read", f"r/{name}: '{p['title'][:60]}' ({rp.get('dwell') or rp.get('seconds') or 30}s)")
             if random.random() < 0.5:
                 self.maybe_upvote("post", p["permalink"], p["author"])
+            self._back_to_listing(last=i == len(picks) - 1)
 
     # ---------------------------------------------------------------- DMs
     def prepare_queued(self, limit: int) -> None:
@@ -253,6 +276,11 @@ class Agent:
         if self.st.contacted.get(u.lower()) is not None:  # this account already messaged them (maybe before a Clear)
             self.st.patch_lead(u, status="skipped", error="this account already messaged them")
             self.st.log("info", f"Skipped u/{u}: already messaged from this account")
+            return
+        why = communities.dm_block(self.st, lead, lead.get("message") or "")  # the client's DM rules (who, how long, disclosure)
+        if why:
+            self.st.patch_lead(u, status="skipped", error=why)
+            self.st.log("info", f"Not messaging u/{u}: {why}")
             return
         claim = None
         if self.central:  # reserve the person for this account first; refuse to send if we can't be sure nobody else has
@@ -419,7 +447,7 @@ class Agent:
                 self.visit_subreddit(sub)
                 if mode == "full":
                     hard = self.dm_tick(2)
-                    if hard and not governor.in_active_hours(s):
+                    if hard and not governor.in_active_hours(s, cadence.wall(self.st.campaign)):
                         break
                 self.b.wait(clamp(lognormal(7, 0.55), 3, 40))
             self.st.log("ok", "Session finished")
@@ -432,6 +460,337 @@ class Agent:
         finally:
             self.b.hud("")
             self.st.save()
+
+    # ---------------------------------------------------------------- the campaign: today's work, by the schedule
+    def read_karma(self) -> int | None:
+        me = self.s.get("my_username")
+        if not me:
+            return None
+        try:
+            d = self.b.reddit_json(f"/user/{me}/about.json")["data"]
+            k = int(d.get("total_karma") or (d.get("link_karma", 0) + d.get("comment_karma", 0)))
+        except Exception as e:
+            self.st.log("warn", f"Couldn't read this account's karma: {e}")
+            return None
+        self.st.campaign["karma"] = k
+        self.st.save()
+        return k
+
+    def _note_timezone(self) -> None:
+        """Remember the time zone the browser shows (it follows the proxy's exit IP): the cadence's waking hours."""
+        try:
+            zone = cadence.zone_for(timezone=self.b.page.evaluate("() => Intl.DateTimeFormat().resolvedOptions().timeZone"))
+        except Exception:
+            return
+        self.st.rezone(browser_timezone=zone)
+
+    def campaign(self, minutes: float | None = None) -> dict:
+        """One session of the campaign. Pigeon never writes here: it delivers what Claude wrote (replies first, then comments, DMs
+        and a post, each only as far as today's phase allows), then spends the rest of the session like a person on Reddit: browsing
+        the account's subreddits, reading, upvoting, joining, and finding threads and people for Claude to write to. Returns today's plan."""
+        self.sync_team()
+        self.stopped = False
+        self._note_timezone()
+        campaign.start(self.st)
+        self.st.campaign["ran"] = self.st.today()  # today's session happened: the scheduler won't start another
+        self.st.save()
+        self.upvotes = self.opp_drafts = self.fails = 0
+        self.deferred.clear()
+        self.b.ready()
+        if not is_reddit_url(self.b.page.url):  # searched for reddit.com and clicked in: never a typed Reddit URL
+            enter_reddit(self.b.page, log=lambda m: self.st.log("info", m))
+            self.b.ready()
+        self.identify()
+        karma = self.read_karma()
+        plan = campaign.today(self.st, karma)
+        self.st.log("info", f"Campaign day {plan['day']}, {plan['phase']}: " + ", ".join(
+            f"{k.replace('_min', ' min')} {plan['left'][k]}" for k in campaign.ACTIONS if plan["left"][k]) + " left today")
+        self.record("campaign.day", f"day {plan['day']} ({plan['phase']})")
+        end = time.time() + (minutes if minutes is not None else self.s["session_minutes"]) * 60
+        self.day_done = False
+        try:
+            if self.s.get("auto_check_replies", True) and (any(l["status"] == "sent" for l in self.st.leads.values())
+                                                           or any(o["status"] == "posted" for o in self.st.opportunities) or self.st.posted):
+                try:
+                    self.check_replies()
+                except Stop:
+                    raise
+                except Exception as e:
+                    self.st.log("warn", f"Couldn't check replies: {e}")
+            self._deliver(karma)
+            if minutes is None and self.st.campaign.get("cadence"):  # a busier cadence: time spent commenting doesn't eat the browsing
+                end = time.time() + self.s["session_minutes"] * 60
+            visited = False
+            while time.time() < end:
+                self.b.check()
+                plan = campaign.today(self.st, karma)
+                if plan["left"]["browse_min"] <= 0:
+                    self.st.log("info", "Today's browsing is done")
+                    if visited:  # this session finished the day; one started after it was already done leaves the window alone
+                        self._close_when_done()
+                    break
+                visited = True
+                t0 = time.time()
+                try:
+                    self._campaign_visit(self.pick_subreddit(), plan)
+                finally:
+                    d = self.st.get_daily()
+                    d["browse_sec"] = d.get("browse_sec", 0) + (time.time() - t0)
+                    self.st.save()
+                self.b.wait(clamp(lognormal(7, 0.55), 3, 40))
+            self.st.log("ok", "Campaign session finished")
+        except Stop:
+            self.stopped = True
+            self.st.log("info", "Stopped")
+        except Exception as e:
+            self.st.log("error", str(e))
+            self.st.bump("errors")
+            raise
+        finally:
+            self.upvote_limit = None
+            self.b.hud("")
+            self.st.save()
+        return campaign.today(self.st, karma)
+
+    def _close_when_done(self) -> None:
+        """Today's work is done (founder: "once the day's work is done make it auto close"): say so, give the person a few seconds to
+        keep the browser open (Stop or Esc), then mark the day done; the session closes the browser and syncs the profile."""
+        if not self.s.get("auto_close", True):
+            return
+        self.b.hud("✅ Today's work is done. Closing this browser in a few seconds")
+        try:
+            self.b.wait(10)  # Stop / Esc on the page raises Stop here: the browser stays open
+        except Stop:
+            self.st.log("info", "Kept the browser open (Stop pressed)")
+            raise
+        self.day_done = True
+        self.st.log("ok", "Today's work is done: closing the browser")
+
+    def _deliver(self, karma: int | None) -> None:
+        """Send what Claude wrote, as today allows. Each failure is logged and the next one is tried."""
+        def attempt(what: str, fn) -> bool:
+            self.b.check()
+            try:
+                fn()
+                return True
+            except Stop:
+                raise
+            except Exception as e:
+                self.st.log("warn", f"{what}: {e}")
+                return False
+        for e in [e for e in self.st.engagements if e["status"] == "new" and (e.get("reply_draft") or "").strip()]:
+            attempt(f"reply to u/{e['author']}", lambda e=e: self.reply_comment(e["id"], e["reply_draft"]))
+        for l in [l for l in self.st.list_leads() if l["status"] == "replied" and (l.get("reply_draft") or "").strip()]:
+            if attempt(f"reply to u/{l['username']}", lambda l=l: self.reply_dm(l["username"], l["reply_draft"])):
+                self.st.patch_lead(l["username"], reply_draft="")
+        plan = campaign.today(self.st, karma)
+        sent = 0  # a draft its sub holds back (a cap, dead hours) stays for a later session; the next one is tried instead
+        for o in [o for o in self.st.opportunities if o["status"] == "pending" and (o.get("draft") or "").strip()]:
+            if sent >= plan["left"]["comment"]:
+                break
+            if attempt(f"comment in r/{o['subreddit']}", lambda o=o: self.post_opportunity(o["id"])):
+                sent += 1
+                self.b.wait(clamp(lognormal(90, 0.5), 40, 300))  # a person doesn't comment back to back
+        plan = campaign.today(self.st, karma)
+        for _ in range(plan["left"]["dm"]):
+            g = governor.check_dm(self.st)
+            if not g["ok"]:
+                if g.get("hard"):
+                    self.st.log("info", f"DMs held: {g['reason']}")
+                    break
+                self.b.wait(min(g.get("wait", 20), 300))
+                continue
+            ready = [l for l in self.st.list_leads() if l["status"] == "ready" and l.get("message") and l["username"].lower() not in self.deferred]
+            if not ready:
+                break
+            try:
+                self.send_dm(ready[0])
+            except TeamHold as h:
+                if h.scope == "team":
+                    break
+                self.deferred.add(ready[0]["username"].lower())
+            except Stop:
+                raise
+            except Exception as e:
+                self.st.log("warn", f"DM to u/{ready[0]['username']}: {e}")
+        plan = campaign.today(self.st, karma)
+        if plan["left"]["post"]:
+            for idea in [i for i in self.st.post_ideas if campaign.campaign_post(i)]:  # the first one its sub lets out now
+                if attempt(f"post in r/{idea['subreddit']}", lambda idea=idea: self.submit_idea(idea["id"])):
+                    break
+
+    def _finding(self, plan: dict) -> bool:
+        """From the phase that writes on: look for threads and people for Claude (it needs the product's words to look for)."""
+        return bool((plan["quota"]["comment"] or plan["quota"]["dm"]) and self._terms())
+
+    def _campaign_visit(self, sub: dict | None, plan: dict) -> None:
+        """A few minutes on one subreddit (or the home feed, when the account has none yet): join it if today allows, often switch the
+        feed to Rising (founder: "automatically looks for rising posts and comments": fresh threads, where an early comment is seen),
+        read a couple of posts (the best match first) and their comments, upvote some, and, from the phase that starts writing, note
+        threads and people that fit for Claude to write to. Now and then, search Reddit for the product's own topics instead."""
+        left = plan["left"]
+        self.upvote_limit = self.upvotes + left["upvote"]
+        self.upvote_ok = sub is None  # random upvotes: from the home feed only
+        finding = self._finding(plan)
+        if sub and finding and random.random() < 0.3:
+            return self._campaign_search(sub["name"], plan)
+        rising = False
+        if sub:
+            name = sub["name"]
+            self.b.hud(f"🕊 Browsing <b>r/{name}</b>")
+            self.record("action.nav", f"r/{name} via {self.b.open_sub(name)}")
+            sub["last_visited"] = time.time()
+            if left["join"] and not sub.get("joined"):
+                r = self.b.cmd({"cmd": "join"}, 30) or {}
+                if r.get("ok"):
+                    sub["joined"] = True
+                    if not r.get("already"):
+                        d = self.st.get_daily()
+                        d["joins"] = d.get("joins", 0) + 1
+                        self.record("action.join", f"r/{name}")
+                        self.st.log("info", f"Joined r/{name}")
+            if random.random() < (0.7 if finding else 0.35):
+                self.b.hud(f"🕊 What's rising in <b>r/{name}</b>")
+                rising = self.b.sort_feed("rising")
+        else:
+            name = "home"
+            self.b.hud("🕊 Looking around Reddit")
+            self.b.navigate(f"{REDDIT}/")
+        self.st.save()
+        br = self.b.cmd({"cmd": "browse", "maxPosts": 25, "seconds": round(clamp(lognormal(36, 0.35), 18, 85))}, 300)
+        posts = br.get("posts") or []
+        for p in posts:
+            p["rising"] = rising
+        self.record("action.browse", f"{'r/' + name if sub else 'home feed'}{' rising' if rising else ''} ({len(posts)} posts)")
+        if not posts:
+            return
+        if sub and finding:
+            self._find(name, posts, plan)
+        best = sorted((p for p in posts if self._matches(p)), key=lambda p: -len(self._matches(p)))[:1] if finding else []
+        rest = [p for p in posts if p not in best]
+        picks = best + random.sample(rest, min(2 - len(best), len(rest)))
+        for i, p in enumerate(picks):
+            self._read_one(p, name, plan, finding, last=i == len(picks) - 1)
+
+    def _read_one(self, p: dict, name: str, plan: dict, finding: bool, last: bool) -> None:
+        """Open a post from the feed (a click), read it and its comments, maybe upvote, note commenters who fit, back to the feed."""
+        self.b.check()
+        self.b.hud(f"🕊 Reading <b>{p['title'][:40]}…</b>")
+        self.b.click_nav(p["permalink"], REDDIT + p["permalink"])
+        rp = self.b.cmd({"cmd": "readPost"}, 240) or {}
+        self.record("action.read", f"r/{p.get('subreddit') or name}: '{p['title'][:60]}' ({rp.get('dwell') or rp.get('seconds') or 30}s)")
+        post = {**p, **{k: v for k, v in (rp.get("post") or {}).items() if v}}
+        if random.random() < 0.6 and post.get("author"):
+            self.maybe_upvote("post", p["permalink"], post["author"])
+        if finding:
+            if not p.get("author"):  # a search result: author and text are only known once it's open
+                self._find(post.get("subreddit") or name, [post], plan)
+            self._find_in_comments(post, rp.get("comments") or [], plan)
+        self._back_to_listing(last=last)
+
+    def _campaign_search(self, name: str, plan: dict) -> None:
+        """Search Reddit for one of the product's own topics through the search bar (founder: "search for its own topics"), in this
+        community or across Reddit, and read the results that fit. Rotates through the product's searches; none twice in a day."""
+        p = self.st.product or {}
+        topics = [t.strip() for t in (p.get("searchQueries") or []) + (p.get("painPhrases") or []) if 3 <= len(t.strip()) <= 60]
+        today = time.strftime("%Y-%m-%d")
+        done = self.st.campaign.get("searched") or {}
+        if done.get("date") != today:
+            done = {"date": today, "q": []}
+        fresh = [t for t in topics if t.lower() not in done["q"]]
+        if not fresh:
+            return
+        q = random.choice(fresh)
+        here = random.random() < 0.5
+        done["q"].append(q.lower())
+        self.st.campaign["searched"] = done
+        self.b.hud(f"🕊 Searching <b>{q[:40]}</b>")
+        results = self.b.search(q, here=here)
+        self.record("action.search", f"'{q}' in {'r/' + name if here else 'all of Reddit'} ({len(results)} results)")
+        self.st.save()
+        if not results:
+            return
+        fit = sorted(results, key=lambda r: -len(self._matches(r)))
+        picks = fit[:2] if self._matches(fit[0]) else random.sample(results, min(1, len(results)))
+        for i, r in enumerate(picks):
+            self._read_one(dict(r, author="", body=""), r.get("subreddit") or name, plan, True, last=i == len(picks) - 1)
+
+    def _terms(self) -> set[str]:
+        p = self.st.product or {}
+        return {t.strip().lower() for k in ("painPhrases", "buyingSignals", "searchQueries", "competitors") for t in p.get(k) or []
+                if len(t.strip()) >= 3}
+
+    def _matches(self, post: dict, text: str | None = None) -> list[str]:
+        text = (text if text is not None else f"{post.get('title', '')} {post.get('body') or ''}").lower()
+        return sorted(t for t in self._terms() if t in text)
+
+    def _waiting(self) -> tuple[int, int]:
+        c = sum(1 for o in self.st.opportunities if o["status"] == "pending" and not (o.get("draft") or "").strip())
+        d = sum(1 for l in self.st.leads.values() if l["status"] == "queued" and not (l.get("message") or "").strip())
+        return c, d
+
+    def _find(self, name: str, posts: list[dict], plan: dict) -> int:
+        """Threads and people worth Claude's words, by what the product's buyers say (pain phrases, buying signals, searches,
+        competitors). Matching only: Claude reads each one and writes or skips it. Rising threads first (an early comment is seen).
+        Keeps no more waiting than two days' worth."""
+        if not self._terms() or plan.get("phase") == "Warm up":  # warm-up only reads and joins: nothing is queued for Claude
+            return 0
+        me = (self.s.get("my_username") or "").lower()
+        hits = []
+        for post in posts:
+            matched = self._matches(post)
+            if matched and (post.get("author") or "").lower() not in ("", me, "[deleted]", "automoderator"):
+                hits.append((bool(post.get("rising")), len(matched), post, matched))
+        hits.sort(key=lambda h: (-h[0], -h[1]))
+        added = 0
+        waiting_c, waiting_d = self._waiting()
+        for rising, _, post, matched in hits:
+            why = ("rising · " if rising else "") + "mentions " + ", ".join(f"'{m}'" for m in matched[:3])
+            if plan["quota"]["comment"] and waiting_c < 2 * plan["quota"]["comment"] and not any(o["id"] == post["id"] for o in self.st.opportunities):
+                if not (self.central and self.central.seen("comment", [post["permalink"]])):
+                    self.st.opportunities.insert(0, dict(id=post["id"], post_url=REDDIT + post["permalink"], title=post["title"],
+                                                         subreddit=post.get("subreddit") or name, author=post["author"], draft="", why=why,
+                                                         status="pending", created_at=time.time(), snippet=(post.get("body") or "")[:1500],
+                                                         source="campaign", rising=rising))
+                    waiting_c += 1
+                    added += 1
+            if plan["quota"]["dm"] and waiting_d < 2 * plan["quota"]["dm"]:
+                r = ops.leads_add(self.ctx, {"leads": [dict(username=post["author"], subreddit=post.get("subreddit") or name,
+                                                             post_url=REDDIT + post["permalink"], post_title=post["title"],
+                                                             snippet=post.get("body") or post["title"], reason=why, source="campaign")]})
+                waiting_d += r["added"]
+                added += r["added"]
+        del self.st.opportunities[100:]
+        if added:
+            self.st.log("info", f"Found {added} for Claude to write to in r/{name}")
+        self.st.save()
+        return added
+
+    def _find_in_comments(self, post: dict, comments: list[dict], plan: dict) -> int:
+        """People in a thread's comments who say what the product's buyers say: leads for Claude to DM (their comment is the evidence)."""
+        if not plan["quota"]["dm"] or not comments:
+            return 0
+        me = (self.s.get("my_username") or "").lower()
+        _, waiting_d = self._waiting()
+        added = 0
+        for c in comments:
+            if waiting_d >= 2 * plan["quota"]["dm"]:
+                break
+            who = (c.get("author") or "").lower()
+            matched = self._matches(c, c.get("text") or "")
+            if not matched or who in ("", me, "[deleted]", "automoderator") or who == (post.get("author") or "").lower():
+                continue
+            why = ("rising · " if post.get("rising") else "") + "commented " + ", ".join(f"'{m}'" for m in matched[:3])
+            link = c.get("permalink") or post["permalink"]
+            r = ops.leads_add(self.ctx, {"leads": [dict(username=c["author"], subreddit=post.get("subreddit") or "",
+                                                         post_url=link if link.startswith("http") else REDDIT + link, post_title=post.get("title") or "",
+                                                         snippet=(c.get("text") or "")[:1500], reason=why, source="campaign")]})
+            waiting_d += r["added"]
+            added += r["added"]
+        if added:
+            self.st.log("info", f"Found {added} in the comments of '{(post.get('title') or '')[:50]}'")
+            self.st.save()
+        return added
 
     # ---------------------------------------------------------------- one-off actions
     def send_lead_now(self, username: str) -> None:
@@ -481,13 +840,20 @@ class Agent:
                            thread=[*(lead.get("thread") or []), {"who": "us", "text": text, "at": time.time()}])
         self.st.log("ok", f"Replied to u/{u}")
 
-    def post_opportunity(self, oid: str) -> None:
+    def post_opportunity(self, oid: str, cap: int | None = None) -> None:
         o = next((x for x in self.st.opportunities if x["id"] == oid), None)
         if not o:
             raise RuntimeError("Opportunity not found")
         if not (o.get("draft") or "").strip():
             raise RuntimeError("This comment hasn't been written yet: write it with opportunity_edit first.")
-        g = governor.check_comment(self.st)
+        try:  # the sub's playbook: what may be said, how much, when, and whether the product may be named yet
+            communities.guard(self.st, o["subreddit"], o["draft"], "comment", o.get("title", ""))
+        except communities.Blocked as b:
+            if b.rewrite:  # back to Claude with the reason (needs_words asks for it again)
+                o.update(rejected=dict(draft=o["draft"], why=str(b)), draft="")
+                self.st.save()
+            raise
+        g = governor.check_comment(self.st, cap=cap)
         if not g["ok"]:
             raise RuntimeError(g["reason"])
         claim = None
@@ -511,14 +877,70 @@ class Agent:
             o["status"] = "posted" if ok else "failed"
             if ok:
                 governor.record_comment(self.st)
+                communities.record(self.st, o["subreddit"], "comment", o["draft"])
             self.st.save()
             if not ok:
                 self.snap("comment-failed")
                 raise RuntimeError(r.get("error") or "Comment failed")
             self.st.log("ok", f"Comment posted in r/{o['subreddit']}")
+            try:  # the thread we commented in gets our upvote too (we're still on its page)
+                self.maybe_upvote("post", o["post_url"], commented=True)
+            except Exception as e:
+                self.st.log("info", f"upvote after the comment didn't go through: {e}")
         finally:
             if claim:
                 self.central.finish(claim, "done" if ok else "failed", "" if ok else (o.get("error") or "not posted"))
+
+    def reply_to_url(self, permalink: str, text: str, cap: int | None = None) -> str:
+        """Reply under any comment, by its permalink (the calendar's 'reply' kind: a comment someone else wrote, in someone else's
+        thread). The same guards as a top-level comment: the sub's playbook (as a comment, so its caps and hours count), the daily
+        comment cap and pause, and one of our accounts per thread (the team claim). Returns the permalink answered."""
+        m = re.search(r"/r/([^/]+)/comments/([^/?#]+)/(?:comment/|[^/?#]+/)([a-z0-9]+)", permalink or "")
+        if not is_reddit_url(permalink or "") or not m:
+            raise RuntimeError("a reply needs a reddit.com comment permalink (…/comments/POST/SLUG/COMMENT/)")
+        sub, post, cid = m.group(1), m.group(2), m.group(3)
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("The reply is empty.")
+        communities.guard(self.st, sub, text, "comment")  # not "reply": that kind is for people who engaged with us first
+        g = governor.check_comment(self.st, cap=cap)
+        if not g["ok"]:
+            raise RuntimeError(g["reason"])
+        thread = f"{REDDIT}/r/{sub}/comments/{post}/"
+        claim = None
+        if self.central:
+            try:
+                claim = self.central.claim("comment", thread, subreddit=sub, title="", body=text, url=permalink)
+            except Unreachable as e:
+                raise RuntimeError(f"{e}. Not replying, to avoid doubling up in a thread.")
+            if not claim.ok:
+                raise RuntimeError(f"the team already commented in this thread: {claim.who()}")
+        ok = False
+        try:
+            self.b.ready()
+            self.st.log("info", f"Replying to a comment in r/{sub}")
+            self.b.hud(f"🕊 Replying in <b>r/{sub}</b>")
+            self.b.navigate(permalink)
+            res = self.b.cmd({"cmd": "replyToComment", "commentId": cid, "text": text}, 180)
+            ok = bool(res.get("ok"))
+            if not ok:
+                code, err = res.get("code"), res.get("error") or res.get("code")
+                self.st.bump("errors")
+                if code == "rate-limit":
+                    governor.pause_for(self.st, 6 * 3600)
+                elif code == "captcha":
+                    governor.pause_for(self.st, 24 * 3600)
+                elif code not in ("blocked", "comment-not-found"):
+                    self.snap(f"reply-{code}")
+                raise RuntimeError(f"Reply not posted: {err}")
+            governor.record_comment(self.st)
+            communities.record(self.st, sub, "comment", text)
+            self.st.log("ok", f"Replied to a comment in r/{sub}")
+            return permalink
+        finally:
+            self.b.hud("")
+            if claim:
+                self.central.finish(claim, "done" if ok else "failed", "" if ok else "not posted")
 
     def check_replies(self) -> int:
         """Find everyone who engaged with us, in any form, and keep what they said:
@@ -687,6 +1109,13 @@ class Agent:
             raise RuntimeError("The reply is empty.")
         if not e.get("context_url"):
             raise RuntimeError("Reddit gave no link to that comment, so it can't be answered in the thread.")
+        try:
+            communities.guard(self.st, e.get("subreddit", ""), text, "reply", e.get("title", ""))
+        except communities.Blocked as b:
+            if b.rewrite and e.get("reply_draft"):
+                e.update(rejected=dict(draft=e["reply_draft"], why=str(b)), reply_draft="")
+                self.st.save()
+            raise
         if self.st.get_daily()["paused_until"] > time.time():
             raise RuntimeError("Messaging is paused on this account (rate limit or captcha). Not replying.")
         self.b.ready()
@@ -708,6 +1137,7 @@ class Agent:
             raise RuntimeError(f"Reply not posted: {err}")
         e.update(status="answered", answer=text, answered_at=time.time())
         self.st.save()
+        communities.record(self.st, e.get("subreddit", ""), "reply", text)
         self.st.log("ok", f"Replied to u/{e['author']} in r/{e['subreddit']}")
 
     # ---------------------------------------------------------------- setup + page scan
@@ -771,8 +1201,9 @@ class Agent:
         return added
 
     # ---------------------------------------------------------------- submit a post
-    def submit_idea(self, iid: str, force: bool = False) -> str:
-        """Post one of the generated ideas as a text post. Only ever on explicit request, never on autopilot. Guarded by
+    def submit_idea(self, iid: str, force: bool = False, cap: int | None = None) -> str:
+        """Post one idea as a text post: on request, or from a campaign session when it is one Claude wrote and today's phase
+        allows a post (never a model-generated idea on its own). Guarded by
         the daily post cap, the subreddit's rules risk, the team's claim on the title and the team's post limits.
         Success is judged by Reddit redirecting to the new thread, never by the click. Returns the post's URL."""
         i = next((x for x in self.st.post_ideas if x["id"] == iid), None)
@@ -782,9 +1213,18 @@ class Agent:
         meta = next((x for x in self.st.subreddits if x["name"].lower() == sub.lower()), None)
         if meta and meta["rules_risk"] == "high" and not force:
             raise RuntimeError(f"r/{sub} bans or limits promotion (rules risk: high). Read its rules; --force posts anyway.")
+        if not force:
+            try:
+                communities.guard(self.st, sub, f"{i['title']}\n{i.get('body') or ''}", "post")
+            except communities.Blocked as b:
+                if b.rewrite:  # not posted as written: off the schedule, back to Claude with the reason
+                    i.update(rejected=str(b), written_by="claude-rejected")
+                    self.st.save()
+                raise
         d = self.st.get_daily()
-        if d.get("posts", 0) >= self.s["posts_per_day"] and not force:
-            raise RuntimeError(f"daily post cap reached ({d.get('posts', 0)}/{self.s['posts_per_day']}); --force overrides")
+        cap = self.s["posts_per_day"] if cap is None else cap  # the calendar passes Pigeon's hard ceiling instead
+        if d.get("posts", 0) >= cap and not force:
+            raise RuntimeError(f"daily post cap reached ({d.get('posts', 0)}/{cap}); --force overrides")
         claim = None
         if self.central:
             try:
@@ -823,6 +1263,7 @@ class Agent:
                 raise RuntimeError("Reddit didn't take the post" + (f": {', '.join(errs)}" if errs else " (no redirect to a new thread within 30s)")
                                    + (f" [{r['unread']}]" if r.get("unread") else ""))
             d["posts"] = d.get("posts", 0) + 1
+            communities.record(self.st, sub, "post", f"{i['title']}\n{i.get('body') or ''}")
             self.st.posted.insert(0, dict(id=iid, subreddit=sub, title=i["title"], url=url, at=time.time()))
             self.st.post_ideas[:] = [x for x in self.st.post_ideas if x["id"] != iid]
             self.st.stats["posts"] = self.st.stats.get("posts", 0) + 1

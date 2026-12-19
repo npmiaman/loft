@@ -67,7 +67,7 @@ pigeon bulk 50 --name "Store {n}" --os windows --proxies proxies.txt --tag store
 pigeon template add "US desktop" --os windows --proxy http://u:p@us.proxy:8000 --tag us
 pigeon new "Client B" --template "US desktop"
 pigeon ls
-pigeon run 1                                # window opens; close it (or Ctrl+C) and it syncs
+pigeon run 1                                # or by name: pigeon run Leap1. Window opens; close it (or Ctrl+C) and it syncs
 pigeon share 1 them@team.com --level run
 pigeon cookies import 1 cookies.txt
 pigeon cookies export 1 out.json
@@ -273,6 +273,17 @@ pigeon app --no-window                         # the profile API the orchestrato
 claude mcp add pigeon -- pigeon mcp            # add --no-send for a read-and-draft-only Claude
 ```
 
+**In someone's own Claude, everything on their computer (the default):** the browser opens on their machine, visibly, each profile on its own proxy, with the Pigeon extension loaded, and they can use it like a normal browser (Reddit only). Nothing runs on a server except the shared team server. For a new person:
+
+```bash
+pip install 'pigeon[desktop,mcp]'        # how this is distributed isn't settled yet: today, from this repo
+pigeon setup --server https://<your Pigeon server> --email you@company.com     # add --register --invite CODE for a new account
+```
+
+`pigeon setup` downloads Camoufox (~1.3 GB, once), installs the Pigeon extension, signs you in (asks for the password), makes you a team if you have none (an invite already gives you one), and adds Pigeon to Claude Code and Claude Desktop. Each step says what it did; running it again changes nothing.
+
+Claude starts `pigeon mcp` itself, and `pigeon mcp` starts Loft in the background (no window) the first time it needs it, so there is nothing to keep open. `pigeon connect-claude [--no-send]` re-registers it; `PIGEON_AUTOSTART_APP=0` turns the automatic start off. Packaged installs carry the extension build (`npm run ship:pigeon` in `extension/` before building the wheel).
+
 **On a server instead of your machine:** `pigeon mcp --http` serves the same tools over HTTPS (Streamable HTTP at `/mcp`) with a bearer token (`pigeon mcp-token`, then `PIGEON_MCP_TOKEN`), and `deploy/host/` packages Loft, the team server, a screen you can sign in on, and this MCP for a Hostinger VPS: see [deploy/host/README.md](deploy/host/README.md). Claude Code connects with `claude mcp add --transport http pigeon https://<domain>/mcp --header "Authorization: Bearer <token>"`; the VS Code panel has `pigeon.remoteUrl`. A server's own IP is a datacenter IP, so HTTP mode starts with `--require-proxy`.
 
 | Tools | |
@@ -280,7 +291,7 @@ claude mcp add pigeon -- pigeon mcp            # add --no-send for a read-and-dr
 | Start here | `playbooks` (every kind of job, one line each) and `playbook(name)` (the exact tool calls, what to check, when to stop). Also in [docs/PLAYBOOKS.md](docs/PLAYBOOKS.md). |
 | Many profiles | `profiles_start` (several at once, staggered, waits until each answers, warns about shared or missing proxies), `profiles_stop`, `fleet_dispatch` (a different job on each profile in one call), `fleet_wait`. `shared_limits` shows what's left of the team's pool of DMs, comments and posts (one pool for all accounts, enforced by the server; the direct `post_reddit_comment` / `send_reddit_dm` tools claim against it like the agent does). At most `PIGEON_MAX_LIVE_PROFILES` (default 2; set it to the plan's account count) browsers run at once. |
 | Campaign | `fleet` (every running profile: state, DMs vs cap, leads, errors), `review_queue` (draft DMs and pending comments across all of them), `fleet_run` (start a run on several at once) |
-| Profiles | `profiles`, `profile_create`, `profile_start`, `profile_stop`, `extension_status`, `extension_install` |
+| Profiles | `profiles`, `profile_create`, `profile_start`, `profile_stop`, `proxy_set` (paste a proxy in the chat: tested before it's saved, only the host is ever shown back), `profile_delete` (for good: removed from the team and its session wiped; needs the exact name, refused while open), `extension_status`, `extension_install` |
 | Agent | `agent_status`, `agent_wait`, `agent_setup`, `agent_run`, `agent_stop`, and for anything else `agent_job` (run, setup, discover, scan, replies, doctor, send, post, submit) and `agent_op` (every state operation: settings, product, subreddits, templates, leads, ideas, team memory; `agent_ops` lists them) |
 | Claude writes | `lead_edit` (DM for a queued lead), `opportunity_edit` / `opportunity_add` (comments), `idea_add` (posts), `reply_dm` (answers in a DM), `reply_engagement` (answers, in public and under their comment, someone who replied to our comment or post or mentioned us), `dm_engager` (takes it private: a DM to someone who engaged with us in public; a draft lead you approve and send, so the daily cap applies) |
 | Claude reads | `leads(status='replied')` and `read_conversation`: the **whole** DM conversation, oldest first, who said what (`conversation.pm` from Reddit's message API, `conversation.chat` from the chat page, `conversation.transcript` as plain text). `engagements`: replies to our comments and posts and mentions, each with the post and the exact chain of comments it sits in (`context.chain`, `mine` = ours). `review_queue` lists everyone waiting for an answer. |
@@ -331,8 +342,11 @@ Run `doctor` on a spare account before pointing Claude at real ones: the selecto
 ## Tests
 
 ```bash
-uv run pytest -q          # 28 tests; the browser ones need Camoufox installed
+uv run pytest -q              # everyday run; the browser tests need Camoufox installed
+uv run pytest -q --runslow    # plus the live-session tests marked slow (~14 min more): run before shipping
 ```
+
+Tests marked `@pytest.mark.slow` drive a real browser through a whole session. They are skipped unless you pass `--runslow` or set `PIGEON_SLOW=1`.
 
 | File | Covers |
 |---|---|

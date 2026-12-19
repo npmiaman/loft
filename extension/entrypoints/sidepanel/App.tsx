@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { EMPTY_AGENT } from '../../lib/storage';
 import { useLeads, useStore } from '../../lib/useStore';
 import ReviewTab from './tabs/ReviewTab';
 import RunTab from './tabs/RunTab';
 import ScoutTab from './tabs/ScoutTab';
+import PigeonPanel from './PigeonPanel';
+import { inLoft } from '../../lib/loft';
 import SettingsTab from './tabs/SettingsTab';
 import SetupTab from './tabs/SetupTab';
 import WarmupTab from './tabs/WarmupTab';
@@ -28,11 +30,9 @@ const readTab = (): TabId => {
   }
 };
 
-const Logo = () => (
-  <svg className="logo" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M3 13c3 0 5-2 6-5 1.5 3 4 4 7 4l5-3-2 5c-1 3-4 5-8 5H7l-3 3v-4c-1-1-1-3-1-5z" />
-    <circle cx="16" cy="9" r=".6" fill="currentColor" />
-  </svg>
+// The postman pigeon, in the pose for how things stand (the Pigeon extension's own pictures): on his scooter while the agent works.
+const Logo = ({ busy }: { busy: boolean }) => (
+  <img className="logo" src={busy ? '/pigeon/scooter.png' : '/pigeon/standing.png'} alt="" width={38} height={38} />
 );
 const Gear = () => (
   <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
@@ -43,6 +43,10 @@ const Gear = () => (
 
 export default function App() {
   const [tab, setTabState] = useState<TabId>(readTab);
+  // Inside Loft the panel is the Pigeon extension's (PigeonPanel); these tabs are Pigeon's own DeepSeek agent, opened from its Settings.
+  const [loft, setLoft] = useState<boolean | null>(null);
+  const [ownAgent, setOwnAgent] = useState(false);
+  useEffect(() => { inLoft().then(setLoft); }, []);
   const [agent] = useStore('agent', EMPTY_AGENT);
   const [opps] = useStore('opportunities', []);
   const [items] = useStore('warmupItems', []);
@@ -55,11 +59,15 @@ export default function App() {
     try { localStorage.setItem(KEY, id); } catch { /* private window: just don't remember */ }
   };
 
+  if (loft === null) return null;
+  if (loft && !ownAgent) return <ConfirmProvider><PigeonPanel onAgent={() => setOwnAgent(true)} /></ConfirmProvider>;
+
   return (
     <ConfirmProvider>
       <div className="app">
+        {loft && <button type="button" className="pp-back-bar" onClick={() => setOwnAgent(false)}>← Back to Pigeon</button>}
         <header className="top">
-          <Logo />
+          <Logo busy={!!agent.running} />
           <h1>Pigeon</h1>
           <span className={`tag ${agent.running ? 'live' : ''}`}>{agent.running ? `Running: ${agent.phase}` : 'Idle'}</span>
           <button className={`gear ${tab === 'settings' ? 'on' : ''}`} aria-label="Settings" aria-pressed={tab === 'settings'} title="Settings" onClick={() => setTab(tab === 'settings' ? 'home' : 'settings')}><Gear /></button>

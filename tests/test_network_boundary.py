@@ -215,8 +215,8 @@ def test_the_loft_browser_goes_through_its_profile_proxy_and_claude_does_not(env
 # ---- the proxy is on the PROFILE: the browser's own, and nothing the machine has ----
 def test_proxy_bypass_adds_the_model_hosts_and_keeps_the_profiles_own():
     from pigeon.engine import DIRECT_HOSTS, proxy_bypass
-    assert proxy_bypass({}) == ".deepseek.com" and ".deepseek.com" in DIRECT_HOSTS
-    assert proxy_bypass({"bypass": "intranet.example, .deepseek.com"}) == "intranet.example,.deepseek.com"  # no repeats, theirs kept
+    assert proxy_bypass({}) == ".deepseek.com,.openrouter.ai" and {".deepseek.com", ".openrouter.ai"} <= set(DIRECT_HOSTS)
+    assert proxy_bypass({"bypass": "intranet.example, .deepseek.com"}) == "intranet.example,.deepseek.com,.openrouter.ai"  # no repeats, theirs kept
 
 
 def test_the_browser_gets_the_model_bypass_only_when_it_has_a_proxy_and_no_proxy_means_no_proxy(tmp_path):
@@ -247,7 +247,8 @@ def test_the_installed_extension_knows_it_is_inside_loft(tmp_path, monkeypatch):
     monkeypatch.setenv("PIGEON_EXTENSION_SRC", str(src))
     monkeypatch.setenv("PIGEON_EXTENSION_HOME", str(tmp_path / "installed"))
     extension.install()
-    assert json.loads((tmp_path / "installed" / "loft.json").read_text()) == {"loft": True}
+    marker = json.loads((tmp_path / "installed" / "loft.json").read_text())
+    assert marker["loft"] is True and marker["app"].startswith("http://127.0.0.1") and marker["token"].startswith("pext_")
     assert not (src / "loft.json").exists()  # a store build never gets the marker
 
 
@@ -293,3 +294,38 @@ def test_a_model_call_from_inside_the_browser_goes_direct_while_reddit_stays_on_
 
     hits, body = visit(())                                                  # control: without the bypass it WOULD ride the proxy
     assert any("model.test" in h for h in hits), hits
+
+
+def test_no_ad_blocker_rides_along_but_the_pigeon_extension_still_does(tmp_path):
+    """Camoufox adds uBlock Origin to every browser unless told not to, and on Reddit it aborts Reddit's own calls (w3-reporting,
+    perfMetrics, sentry). Through Camoufox's own launch_options: uBlock's folder is not in what the browser loads, ours still is."""
+    from camoufox import DefaultAddons
+    from camoufox.addons import get_addon_path
+    from camoufox.utils import launch_options
+    from camoufox.pkgman import launch_path
+    from pigeon.engine import camoufox_options, host_os, new_fingerprint
+    opts = camoufox_options(dict(fingerprint=new_fingerprint(host_os()), os=host_os(), canvas="real"), tmp_path / "p", True)
+    assert DefaultAddons.UBO in opts["exclude_addons"]
+    ours = tmp_path / "pigeon-ext"
+    ours.mkdir()
+    (ours / "manifest.json").write_text("{}")
+    lo = {k: v for k, v in opts.items() if k not in ("persistent_context", "user_data_dir")}
+    try:
+        browser = launch_path()
+    except Exception:
+        pytest.skip("Camoufox browser not installed")
+    env = launch_options(**{**lo, "addons": [str(ours)]})["env"]  # Camoufox hands its config to the browser in CAMOU_CONFIG_1..n
+    loaded = json.loads("".join(env[f"CAMOU_CONFIG_{i}"] for i in range(1, 100) if f"CAMOU_CONFIG_{i}" in env)).get("addons") or []
+    assert str(ours) in loaded
+    assert get_addon_path("UBO", browser) not in loaded
+
+
+def test_the_control_channel_is_up_before_the_start_page_loads(tmp_path, monkeypatch):
+    """The Pigeon panel in the window connects through the control channel; the start page (front page, then /login, through a proxy)
+    takes tens of seconds, so the channel must not wait for it (founder: "this always takes too much time to connect")."""
+    from pigeon import control, reddit_only
+    live_at_start = []
+    monkeypatch.setattr(reddit_only, "open_start", lambda page, url, log=None: live_at_start.append(control.is_live(5, tmp_path)))
+    run_interactive(tmp_path, {"start_url": "https://www.reddit.com/login"})
+    assert live_at_start == [True]
+    assert not control.is_live(5, tmp_path)  # and it is closed again when the browser goes

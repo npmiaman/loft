@@ -207,6 +207,7 @@ def test_sending_is_refused_when_the_brain_cannot_be_asked(tmp_path):
         ag.post_opportunity("o")
 
 
+@pytest.mark.slow
 @needs_browser
 def test_two_accounts_never_dm_the_same_person_or_comment_twice(page, tmp_path, fast, team):
     owner, tid, a, b = team
@@ -231,7 +232,7 @@ def test_two_accounts_never_dm_the_same_person_or_comment_twice(page, tmp_path, 
     with pytest.raises(RuntimeError, match="team already commented.*acct-a"):
         ag_b.post_opportunity("/r/saas/comments/p1/t1/")
     assert st_b.opportunities[0]["status"] == "skipped"
-    assert owner.pigeon_summary(tid)["by_kind"] == {"dm": 1, "comment": 1}
+    assert owner.pigeon_summary(tid)["by_kind"] == {"dm": 1, "comment": 1, "upvote": 1}  # the thread we commented in is upvoted too
 
 
 @needs_browser
@@ -247,6 +248,7 @@ def test_failed_send_releases_the_claim_for_another_account(page, tmp_path, fast
 
 
 # ------------------------------------------------------------------ one live session, every feature, through the control channel
+@pytest.mark.slow
 @needs_browser
 def test_every_feature_inside_one_live_session(mock_context, tmp_path, fast, team, monkeypatch):
     owner, tid, pid, _ = team
@@ -325,7 +327,7 @@ def test_every_feature_inside_one_live_session(mock_context, tmp_path, fast, tea
     assert final.get_lead("dev_bob")["message"].startswith(("Hey", "Hi", "Hello")) and "dev_bob" in final.get_lead("dev_bob")["message"]
     # the whole thing is on the team's shared record
     s = owner.pigeon_summary(tid)
-    assert s["by_kind"] == {"dm": 1, "comment": 1, "post": 1}, s
+    assert s["by_kind"] == {"dm": 1, "comment": 1, "post": 1, "upvote": 1}  # the thread we commented in is upvoted too, s
     assert owner.pigeon_events(tid, kind="dm")[0]["target"] == "dev_bob"
     assert mock_context.seen["users"] == ["dev_bob"]  # only the one DM was sent; skipped/ready leads were not touched
 

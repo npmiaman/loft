@@ -1,6 +1,7 @@
 // Executes a WarmupPlan: each session works through today's quotas, subreddit by subreddit, through the same human-paced
 // cursor the rest of Pigeon uses. agent.ts supplies the browser plumbing (`Io`) so this file has no hidden state.
 import * as store from '../storage';
+import { hasModel } from '../llm-core';
 import { getSettings } from '../storage';
 import { clamp, lognormal, rand } from '../rand';
 import type { AgentState, PostData, WarmupCounts, WarmupDaily, WarmupItem, WarmupState } from '../types';
@@ -229,7 +230,7 @@ export async function runWarmup(io: Io, sessionMinutes: number): Promise<void> {
   let w = await getWarmup();
   const plan = w.plan;
   if (!plan) throw new Error('Upload your SOP and build the warm-up plan first (Warm-up tab).');
-  if (!s.deepseekKey) throw new Error('Add your DeepSeek key in Settings.');
+  if (!hasModel(s)) throw new Error('Add a model key in Settings.');
   if (!w.startedAt) {
     w = { ...w, startedAt: Date.now() };
     await store.set('warmup', w);

@@ -37,11 +37,11 @@ def test_every_server_tool_has_a_card_and_every_card_has_a_tool():
 @node
 def test_the_tools_that_reach_other_people_are_marked_live():
     kinds = catalog()
-    assert {n for n, k in kinds.items() if k == "live"} == {"send_lead", "reply_dm", "reply_engagement", "post_comment", "submit_post"}
+    assert {n for n, k in kinds.items() if k == "live"} == {"send_lead", "reply_dm", "reply_engagement", "post_comment", "submit_post", "campaign_start"}
     assert {n for n, k in kinds.items() if k == "direct"} == {"send_reddit_dm", "post_reddit_comment"}
 
 
 @node
 def test_the_panels_own_node_tests_pass():
-    r = subprocess.run(["node", "--test", "--test-timeout=30000", "test/tools.test.js", "test/fleet.test.js", "test/compose.test.js"], cwd=VSCODE, capture_output=True, text=True)
+    r = subprocess.run(["node", "--test", "--test-timeout=30000", "test/tools.test.js", "test/fleet.test.js", "test/compose.test.js", "test/liveui.test.js"], cwd=VSCODE, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-500:]

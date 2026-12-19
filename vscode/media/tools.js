@@ -8,6 +8,14 @@
   const n = x => (x == null ? '' : String(x));
   const who = i => (i.username ? `u/${String(i.username).replace(/^u\//, '')}` : '');
   const prof = i => (i.id != null ? `profile ${i.id}` : 'profile');
+  // a proxy as the person pasted it -> just its host (never the username or password)
+  const proxyHost = (p) => {
+    p = n(p).trim(); if (!p) return '';
+    const four = p.split(':');
+    if (!p.includes('://') && !p.includes('@') && four.length === 4) return four[0];
+    const at = p.lastIndexOf('@'), rest = (at >= 0 ? p.slice(at + 1) : p.replace(/^[a-z0-9]+:\/\//i, ''));
+    return rest.split(':')[0];
+  };
   const count = (a, w) => `${(a || []).length} ${w}${(a || []).length === 1 ? '' : 's'}`;
 
   // name: [icon, title(input), kind, arg(input)]
@@ -17,15 +25,24 @@
     // ---- start here
     playbooks: ['📚', () => 'Looking up playbooks', 'read'],
     playbook: ['📖', i => `Playbook: ${n(i.name).replace(/_/g, ' ')}`, 'read'],
+    communities: ['🗺', i => i.client ? `Subreddit playbooks for ${n(i.client)}` : 'Listing subreddit playbooks', 'read'],
+    community: ['📜', i => `How r/${n(i.subreddit)} works for ${n(i.client)}`, 'read'],
+    community_check: ['✅', i => `Checking a ${n(i.kind) || 'comment'} for r/${n(i.subreddit)}`, 'read'],
+  community_status: ['🚦', () => 'Where this account stands in each subreddit', 'read'],
+  community_research: ['🔎', i => `Researching ${(i.subreddits || []).length} subreddit${(i.subreddits || []).length === 1 ? '' : 's'}`, 'read'],
+  community_save: ['💾', i => `Saving the subreddit playbook for ${n(i.playbook && i.playbook.client)}`, 'write'],
+  community_set: ['✏️', i => `Updating r/${n(i.subreddit)} for ${n(i.client)}`, 'write'],
     // ---- profiles
     profiles: ['🪪', () => 'Listing profiles', 'read'],
     profile_create: ['➕', i => `Creating profile ${n(i.name)}`, 'setup'],
     profile_start: ['🚀', i => `Starting ${prof(i)}`, 'setup'],
     profile_stop: ['⏹', i => `Stopping ${prof(i)}`, 'setup'],
+    profile_delete: ['🗑', i => `Deleting ${prof(i)}${i.confirm ? ` (${i.confirm})` : ''}`, 'setup'],
     extension_status: ['🧩', () => 'Checking the Pigeon extension', 'read'],
     extension_install: ['🧩', () => 'Installing the Pigeon extension', 'setup'],
     // ---- network
     proxy_check: ['🛡', i => `Checking proxy on ${prof(i)}`, 'proxy'],
+    proxy_set: ['🛡', i => (String(i.proxy || '').trim() ? `Setting the proxy on ${prof(i)}` : `Removing the proxy from ${prof(i)}`), 'proxy', i => proxyHost(i.proxy)],
     proxy_open_loft: ['🌐', () => 'Opening Loft to add a proxy', 'proxy'],
     // ---- limits
     shared_limits: ['📊', () => 'Checking the shared DM / comment / post pool', 'read'],
@@ -63,6 +80,10 @@
     opportunity_add: ['➕', i => `Adding a comment draft${i.subreddit ? ` in r/${i.subreddit}` : ''}`, 'write'],
     opportunity_edit: ['✏️', () => 'Editing a comment draft', 'write'],
     opportunity_skip: ['🚫', () => 'Skipping a comment opportunity', 'write'],
+    campaign: ['📅', i => `Checking the campaign · ${prof(i)}`, 'read'],
+    campaign_set: ['🗓️', i => `Changing the campaign · ${prof(i)}`, 'write'],
+    campaign_start: ['🕊️', i => `Running a campaign session · ${prof(i)}`, 'live'],
+    reply_later: ['↩️', i => `Saving a reply${i.target ? ` to ${i.target}` : ''} for the session`, 'write'],
     idea_add: ['💡', i => `Adding a post idea${i.subreddit ? ` for r/${i.subreddit}` : ''}`, 'write'],
     // ---- LIVE: these act on Reddit
     send_lead: ['✉️', i => `Sending the DM to ${who(i)}`, 'live', who],
@@ -81,7 +102,7 @@
   };
 
   // Jobs and ops that send, reply or publish. Anything else the agent runs only reads, grades and queues.
-  const SENDING_JOBS = new Set(['send', 'post', 'replies', 'reply', 'reply_comment', 'submit']);
+  const SENDING_JOBS = new Set(['send', 'post', 'replies', 'reply', 'reply_comment', 'submit', 'campaign']);
   const SENDING_MODES = new Set(['dm', 'full']);
   const jobLive = (kind, args) => SENDING_JOBS.has(kind) || (kind === 'run' && SENDING_MODES.has((args || {}).mode));
 
@@ -123,5 +144,12 @@
     return e && e[3] ? n(e[3](input || {})) : '';
   }
 
-  return { catalog: C, names: Object.keys(C), short, isPigeon, isLive, present, arg, SENDING_JOBS, SENDING_MODES };
+  // what a card shows as the step's input: secrets masked (a proxy keeps only its host)
+  function safeInput(name, input) {
+    const i = input || {};
+    if (short(name) === 'proxy_set' && i.proxy) return { ...i, proxy: `${proxyHost(i.proxy)} (username and password hidden)` };
+    return i;
+  }
+
+  return { catalog: C, names: Object.keys(C), short, isPigeon, isLive, present, arg, safeInput, proxyHost, SENDING_JOBS, SENDING_MODES };
 });

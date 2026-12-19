@@ -13,6 +13,7 @@ dependencies = [
     "httpx>=0.28.1",
     "uvicorn>=0.54.0",
     "websockets>=17.4",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +37,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["pigeon"]
 # The built Next.js UI is gitignored (hatch honours that), so include it explicitly when it has been built.
-artifacts = ["pigeon/web_ui/**"]
+artifacts = ["pigeon/web_ui/**", "pigeon/ext_assets/**"]  # the Pigeon extension build (`npm run ship:pigeon` in extension/), so `pigeon setup` can install it
 
 [tool.uv]
 # Local dev and the test suite need everything: browser, server drivers, moto.
@@ -51,4 +52,9 @@ dev = [
     "pywebview>=5",
     "moto[server]>=5.2.6",
     "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: live-session test (a real browser through a whole session); skipped unless --runslow or PIGEON_SLOW=1",
 ]

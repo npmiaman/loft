@@ -2,7 +2,7 @@
   "name": "pigeon-vscode",
   "displayName": "Pigeon",
   "description": "Claude Code, wired to Pigeon: run Reddit browser profiles and whole outreach campaigns from a chat panel beside Claude Code. Claude finds the people, writes every message, and Pigeon sends within the account and team limits.",
-  "version": "0.7.0",
+  "version": "0.7.3",
   "publisher": "pigeon",
   "license": "UNLICENSED",
   "engines": {

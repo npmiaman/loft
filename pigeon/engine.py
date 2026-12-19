@@ -78,7 +78,7 @@ EXIT_IP_URLS = ("https://api64.ipify.org", "https://ifconfig.co/ip", "https://ic
 # Hosts the extension may call from INSIDE the browser that are not Reddit: the model API. Browser traffic goes through the profile's proxy,
 # which is the account's identity, so these are sent direct instead (Playwright's proxy.bypass): a model call isn't Reddit and must not
 # ride the account's proxy, or tie its IP to anything but Reddit. No Reddit page loads from them, so nothing about the page changes.
-DIRECT_HOSTS = (".deepseek.com",)
+DIRECT_HOSTS = (".deepseek.com", ".openrouter.ai")  # the model hosts: never through the account's proxy
 
 
 def proxy_bypass(proxy: dict) -> str:
@@ -295,6 +295,7 @@ def default_canvas(os_name: str) -> str:
 
 
 def camoufox_options(info: dict, user_data_dir: Path, headless: bool = False) -> dict:
+    from camoufox import DefaultAddons  # here, like every camoufox import in this module (the server never needs the browser)
     proxy = info.get("proxy")
     opts = dict(
         persistent_context=True,
@@ -310,6 +311,10 @@ def camoufox_options(info: dict, user_data_dir: Path, headless: bool = False) ->
         # One IP per profile. On dual-stack networks (e.g. Airtel) pages arrive over IPv6 while WebRTC shows
         # the IPv4 address, and checkers read two IPs as "hiding your real IP" (BrowserScan -10%, measured).
         firefox_user_prefs={"network.dns.disableIPv6": True},
+        # No ad blocker. Camoufox loads uBlock Origin into every browser by default, and on Reddit it blocks Reddit's own requests
+        # (w3-reporting, perfMetrics, sentry, the ad pixel: measured, NS_ERROR_ABORT, guard or no guard). Loft opens only Reddit, so
+        # it buys nothing there, and it leaves Reddit's own scripts with failed calls (a signup step answered "Something went wrong").
+        exclude_addons=[DefaultAddons.UBO],
     )
     if not opts["canvas_noise"] and info.get("os") != host_os():
         raise PigeonError(400, f"canvas 'real' needs a {host_os()} profile on this machine; this one is {info.get('os')}")
@@ -386,6 +391,9 @@ def prepare_launch(info: dict, user_data_dir: Path, headless: bool = False, seed
     """Camoufox options for a profile, with a live proxy check: the measured exit IP drives timezone, geolocation and WebRTC; the
     language is English by default (see browser_locale), stable per profile; and the default speech voice follows that language.
     `expect`, if given, is filled with what the launched browser should then show (see audit_identity)."""
+    from . import blocked
+    blocked.check_account(user_data_dir)
+    blocked.check_proxy(info.get("proxy"))  # before the proxy is contacted at all
     opts = camoufox_options(info, user_data_dir, headless)
     expect = {} if expect is None else expect
     cc = None
@@ -393,6 +401,7 @@ def prepare_launch(info: dict, user_data_dir: Path, headless: bool = False, seed
         chk = check_proxy(info["proxy"])
         if not chk["ok"]:
             raise PigeonError(502, f"proxy not working: {chk['error']}")
+        blocked.check_ip(chk["ip"])
         opts["geoip"] = chk["ip"]
         expect["ip"] = chk["ip"]
         log(f"proxy exit {chk['ip']} ({chk['ms']} ms)")
@@ -437,12 +446,15 @@ AUDIT_JS = """() => new Promise(res => {
 def audit_identity(context, expect: dict) -> list[dict]:
     """Read every language/country-dependent signal from the REAL launched browser and compare it with what the profile's language
     and exit IP imply. Returns [{signal, ok, actual, expected}]. A mismatch is a tell a thorough checker can use, so it is reported."""
-    page = context.new_page()
+    blank = [p for p in context.pages if p.url in ("", "about:blank")]  # the launch's own first tab: no second window, even for a moment
+    page = blank[0] if blank else context.new_page()
     try:
-        page.goto("about:blank")
+        if page.url not in ("", "about:blank"):
+            page.goto("about:blank")
         got = page.evaluate(AUDIT_JS)
     finally:
-        page.close()
+        if not blank:
+            page.close()
     loc = expect.get("locale") or []
     primary = loc[0] if loc else None
     rows = []

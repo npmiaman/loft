@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { hasBuiltinKey } from '../../../lib/llm-core';
 import { keyCheckMessage, parseNum, validateSettings } from '../../../lib/panel';
 import { dmCap } from '../../../lib/safety';
 import { planStatus } from '../../../lib/sop/plan';
@@ -7,6 +8,7 @@ import { useStore } from '../../../lib/useStore';
 import type { Settings } from '../../../lib/types';
 import { checkBackend } from '../../../lib/scout/remote';
 import { Field, Notice, Toggle, send } from '../ui';
+import LoftProfiles from './LoftProfiles';
 
 /** A number box that keeps what you type and only saves valid values (no 0 while the box is empty). */
 export function NumField(p: {
@@ -52,7 +54,8 @@ export function KeyField({ onDone }: { onDone?: () => void }) {
   };
   return (
     <>
-      <Field label="DeepSeek API key" hint="Stored only in this browser. Get one at platform.deepseek.com.">
+      <Field label={hasBuiltinKey() ? 'Your own model key (optional)' : 'DeepSeek API key'}
+        hint={hasBuiltinKey() ? 'Pigeon already has a model key, so you can leave this empty. Add a DeepSeek or OpenRouter key to use your own account instead. Stored only in this browser.' : 'Stored only in this browser. Get one at platform.deepseek.com.'}>
         <input type="password" value={key} onChange={(e) => { setDraft(e.target.value.trim()); setRes(null); if (!onDone) setS({ ...s, deepseekKey: e.target.value.trim() }); }} placeholder="sk-..." />
       </Field>
       <button className="btn sm" disabled={!key.trim()} onClick={test}>Test key</button>
@@ -167,6 +170,7 @@ export default function SettingsTab() {
           <dt>DM ramp</dt><dd>The built-in limit for new accounts: 5 DMs a day, rising to your max over about 8 days.</dd>
         </dl>
       </div>
+      <LoftProfiles />
     </>
   );
 }

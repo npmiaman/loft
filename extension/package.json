@@ -14,6 +14,7 @@
     "build:firefox:testbridge": "wxt build -b firefox --mv3 -m testbridge",
     "sync:pigeon": "wxt build && cp .output/chrome-mv3/content-scripts/reddit.js ../pigeon/agent/assets/reddit.js",
     "sync:loft": "npm run sync:pigeon",
+    "ship:pigeon": "wxt build -b firefox --mv3 && node -e \"const f=require('fs');f.rmSync('../pigeon/ext_assets',{recursive:true,force:true});f.cpSync('.output/firefox-mv3','../pigeon/ext_assets',{recursive:true});console.log('extension copied to pigeon/ext_assets')\"",
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox --mv3",
     "typecheck": "tsc --noEmit",

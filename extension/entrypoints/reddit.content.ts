@@ -1,10 +1,12 @@
 import { defineContentScript } from 'wxt/utils/define-content-script';
+import { isOpen as isFloatOpen, restoreFloat, toggleFloat } from '../lib/page/float';
 import type { CommentData, DmResult, PostData, ReadMeta } from '../lib/types';
 import { GhostCursor } from '../lib/page/cursor';
 import { deepQueryAll, editorText, findClickables, inViewport, isVisible, pageText, typeInto, typoLog } from '../lib/page/dom';
-import { AbortError, clamp, lognormal, pick, rand, setAborted, sleep, smoothScrollBy, waitFor } from '../lib/page/human';
+import { AbortError, clamp, hasNative, lognormal, native, pick, rand, setAborted, sleep, smoothScrollBy, waitFor } from '../lib/page/human';
 import { persona, t, userPace } from '../lib/page/persona';
 import { isHuman, readComments, readPosts } from '../lib/page/reader';
+import { confirmOrDismiss, dismissPopups } from '../lib/page/popups';
 
 const cursor = new GhostCursor();
 
@@ -18,6 +20,7 @@ async function browse(maxPosts: number, seconds: number): Promise<PostData[]> {
   const end = Date.now() + seconds * 1000;
   let stale = 0;
   while (Date.now() < end && seen.size < maxPosts && stale < 4) {
+    await dismissPopups(cursor); // Reddit pops things up mid-scroll (Reddit Pro, notifications): close them like a person
     const before = seen.size;
     for (const p of readPosts()) if (isHuman(p.author)) seen.set(p.id, p);
     stale = seen.size === before ? stale + 1 : 0;
@@ -64,6 +67,7 @@ async function readPost(opts: { deep?: boolean; me?: string } = {}): Promise<{ p
   const needMs = () => clamp(t((wordCount(`${post?.title ?? ''} ${post?.body ?? ''}`) / 230 + [...comments.values()].reduce((n, c) => n + wordCount(c.text), 0) / 420) * 60_000, 0.25) * persona.patience, 7000, 130_000);
 
   for (let pass = 0; pass < maxPasses; pass++) {
+    await dismissPopups(cursor);
     collect();
     const els = (deepQueryAll('shreddit-comment') as HTMLElement[]).filter(inViewport);
     if (els.length) {
@@ -111,6 +115,132 @@ function clickLinkAsync(hrefIncludes: string): { ok: boolean } {
   return { ok: true };
 }
 
+// ------------------------------------------------------------------ getting around like a person (founder: "it just teleports")
+// To another community: a link to it already on screen (the left nav's communities, a mention), or the search bar: click it, take off the
+// "r/<this sub>" filter chip, type the name, pick the community from the suggestions (or press Enter and pick it from the results).
+// Back from a post: Reddit's own back arrow. Python falls back to the browser's back button, and only then to the address.
+const deepActive = (): Element | null => {
+  let a: Element | null = document.activeElement;
+  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+  return a;
+};
+const isField = (el: Element | null): el is HTMLInputElement | HTMLTextAreaElement =>
+  !!el && (el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && /^(text|search)?$/i.test(el.type || '')));
+const SEARCH_FIELD = 'faceplate-search-input textarea, faceplate-search-input input[name="q"], reddit-search-large textarea, input[name="q"], [role="search"] input, [role="search"] textarea';
+const SEARCH_HOST = 'faceplate-search-input, reddit-search-large, [role="search"]';
+const SCOPE_CHIP = 'rpl-input-chip, [aria-label^="Remove r/" i]';
+
+/** Links that go to exactly r/<name> (not a post inside it), visible ones first. */
+function subLinks(name: string, below = -Infinity): HTMLAnchorElement[] {
+  const want = `/r/${name.toLowerCase()}`;
+  return (deepQueryAll('a[href]') as HTMLAnchorElement[])
+    .filter((a) => pathOf(a.getAttribute('href') ?? '') === want && a.getClientRects().length > 0 && a.getBoundingClientRect().top > below)
+    .sort((x, y) => Number(isVisible(y) && inViewport(y)) - Number(isVisible(x) && inViewport(x)));
+}
+
+/** A real key press that leaves the page (Enter in the search bar): queued after the command has answered, since the page it was asked
+ *  on is gone once the key lands. The bridge carries it out while it waits for the next page. */
+const pressAfterAnswer = (key: string) => setTimeout(() => { native({ t: 'key', key, hold: 80 }).catch(() => {}); }, 0);
+
+/** Click into the search bar. keepScope=false takes off the "r/<this sub>" chip first (search all of Reddit). Returns the field. */
+async function focusSearch(keepScope: boolean): Promise<HTMLInputElement | HTMLTextAreaElement | null> {
+  const field0 = (deepQueryAll(SEARCH_FIELD) as HTMLElement[]).find(isVisible);
+  const host = field0 ?? (deepQueryAll(SEARCH_HOST) as HTMLElement[]).find(isVisible);
+  if (!host) return null;
+  await cursor.click(host);
+  await sleep(t(450, 0.4));
+  const chip = keepScope ? null : (deepQueryAll(SCOPE_CHIP) as HTMLElement[]).find(isVisible);
+  if (chip) { // searching "in r/<this sub>": take the filter off first, like a person would
+    await cursor.click(chip);
+    await sleep(t(350, 0.4));
+  }
+  let field = deepActive();
+  if (!isField(field)) {
+    const f = (deepQueryAll(SEARCH_FIELD) as HTMLElement[]).find(isVisible) ?? (deepQueryAll(SEARCH_FIELD) as HTMLElement[])[0];
+    if (f) { await cursor.click(f).catch(() => f.focus()); field = deepActive(); }
+    if (!isField(field)) field = f ?? null;
+  }
+  if (!isField(field)) return null;
+  if (field.value) { // something already typed there: clear it the way a person does
+    field.focus();
+    for (let i = field.value.length; i > 0 && field.value; i--) {
+      if (!(hasNative() && (await native({ t: 'key', key: 'Backspace', hold: 60 })))) { field.value = ''; break; }
+    }
+  }
+  return field;
+}
+
+/** Search Reddit for a topic through the search bar (here = only this community), then Enter: the results page loads. */
+async function searchFor(q: string, here: boolean): Promise<{ ok: boolean }> {
+  if (!hasNative()) return { ok: false }; // Enter must be a real key press
+  const field = await focusSearch(here);
+  if (!field) return { ok: false };
+  await typeInto(field, q, 'field');
+  await sleep(t(500, 0.5));
+  pressAfterAnswer('Enter'); // Enter loads the results page: answer first
+  return { ok: true };
+}
+
+/** The posts listed on a search results page (or any listing): id, link, title, community. */
+function searchResults(): { ok: boolean; posts: { id: string; permalink: string; title: string; subreddit: string }[] } {
+  const seen = new Map<string, { id: string; permalink: string; title: string; subreddit: string }>();
+  for (const a of deepQueryAll('a[href*="/comments/"]') as HTMLAnchorElement[]) {
+    const m = pathOf(a.getAttribute('href') ?? '').match(/^\/r\/([^/]+)\/comments\/([a-z0-9]+)/);
+    if (!m || a.getClientRects().length === 0) continue;
+    const [, sub = '', id = ''] = m;
+    const title = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const cur = seen.get(id);
+    if (!cur || title.length > cur.title.length) seen.set(id, { id, permalink: `/r/${sub}/comments/${id}/`, title, subreddit: sub });
+  }
+  return { ok: true, posts: [...seen.values()].filter((p) => p.title.length >= 8).slice(0, 25) };
+}
+
+async function openSub(name: string, prefer: 'link' | 'search' | 'results' = 'search'): Promise<{ ok: boolean; how?: string }> {
+  const go = (a: Element, how: string) => { setTimeout(() => cursor.click(a).catch(() => {}), 0); return { ok: true, how }; }; // answer first: the click leaves the page
+  if (prefer !== 'search') {
+    const onScreen = subLinks(name).find((a) => isVisible(a) && (prefer === 'results' || inViewport(a)));
+    if (onScreen) return go(onScreen, prefer === 'results' ? 'results' : 'link');
+    if (prefer === 'results') return { ok: false };
+  }
+  const field = await focusSearch(false);
+  if (!field) return { ok: false, how: 'no search bar' };
+  await typeInto(field, name, 'field');
+  const top = field.getBoundingClientRect().bottom - 4;
+  const hit = await waitFor(() => subLinks(name, top).find((a) => isVisible(a) && inViewport(a)), Math.round(t(3500, 0.2)));
+  if (hit) {
+    await cursor.linger(t(500, 0.5)); // reads the suggestions
+    return go(hit, 'search');
+  }
+  if (!hasNative()) return { ok: false, how: 'no suggestion' };
+  await sleep(t(300, 0.4));
+  pressAfterAnswer('Enter'); // no suggestion: search (answer first: it loads the results page), then pick it from the results
+  return { ok: true, how: 'enter' };
+}
+
+/** Change how the feed is sorted (Best/Hot/New/Top/Rising) the way a person does: open the "Sort by" menu, pick one. */
+async function sortFeed(sort: string): Promise<{ ok: boolean; already?: boolean }> {
+  const want = sort.toLowerCase();
+  const btn = (deepQueryAll('button[aria-label^="Sort by" i], shreddit-sort-dropdown button[aria-haspopup]') as HTMLElement[]).find((b) => isVisible(b));
+  if (!btn) return { ok: false };
+  if (new RegExp(`:\\s*${want}\\b`, 'i').test(btn.getAttribute('aria-label') ?? '') || (btn.innerText || '').trim().toLowerCase() === want)
+    return { ok: true, already: true };
+  await cursor.click(btn);
+  const item = await waitFor(() => (deepQueryAll('shreddit-sort-dropdown a[href], [role="menu"] a[href], li a[href]') as HTMLAnchorElement[])
+    .find((a) => isVisible(a) && pathOf(a.getAttribute('href') ?? '').endsWith(`/${want}`)), 3000);
+  if (!item) return { ok: false };
+  await cursor.linger(t(400, 0.5));
+  setTimeout(() => cursor.click(item).catch(() => {}), 0); // answer first: picking it loads the sorted feed
+  return { ok: true };
+}
+
+function goBack(): { ok: boolean } {
+  const b = (deepQueryAll('pdp-back-button button, pdp-back-button, button[aria-label="Back" i], a[aria-label="Back" i]') as HTMLElement[])
+    .find((el) => isVisible(el) && inViewport(el));
+  if (!b) return { ok: false };
+  setTimeout(() => cursor.click(b).catch(() => {}), 0);
+  return { ok: true };
+}
+
 // ------------------------------------------------------------------ upvote
 async function upvote(scope: 'post' | 'comment', permalink?: string): Promise<{ ok: boolean; already?: boolean }> {
   const host =
@@ -134,9 +264,10 @@ async function join(): Promise<{ ok: boolean; already?: boolean }> {
   if (/^joined$/i.test((state.innerText || '').trim()) || /^joined\b/i.test(state.getAttribute('aria-label') ?? '')) return { ok: true, already: true };
   await cursor.linger(t(900, 0.5));
   await cursor.click(state);
-  await sleep(t(900, 0.5));
+  // Some communities ask first (their rules, "Join r/x?"), and Reddit may pop something else up: confirm ours, close the rest
+  const asked = await confirmOrDismiss(cursor);
   const joined = await waitFor(() => findClickables(/^joined$/i, '')[0], 4000);
-  return joined ? { ok: true } : { ok: false };
+  return joined ? { ok: true, ...(asked === 'confirmed' ? { confirmed: true } : {}) } : { ok: false };
 }
 
 // ------------------------------------------------------------------ DM
@@ -506,6 +637,8 @@ function scanInbox() {
 }
 
 /** Run one command from the extension (or, in the test-only build, from a test page). Never throws: errors come back as {ok:false}. */
+const ACTS = new Set(['browse', 'readPost', 'clickLink', 'openSub', 'goBack', 'sortFeed', 'searchFor', 'upvote', 'join', 'dm', 'postComment', 'replyToComment', 'openChat', 'submitPost', 'idleClick']);
+
 async function handle(msg: any): Promise<unknown> {
   if (msg.cmd === 'abort') {
     setAborted(true);
@@ -514,8 +647,10 @@ async function handle(msg: any): Promise<unknown> {
   }
   setAborted(false);
   try {
+    if (ACTS.has(msg.cmd)) await dismissPopups(cursor); // nothing a person does on the page goes through a pop-up left open
     switch (msg.cmd) {
       case 'ping': return { ok: true, url: location.href };
+      case 'me': return whoAmI();
       case 'url': return { ok: true, url: location.href };
       case 'hud': cursor.hud(msg.text ?? ''); return { ok: true };
       case 'idleClick': return { ok: await cursor.idleClick() };
@@ -530,6 +665,11 @@ async function handle(msg: any): Promise<unknown> {
       case 'browse': return { ok: true, posts: await browse(msg.maxPosts ?? 25, msg.seconds ?? 35) };
       case 'readPost': return { ok: true, ...(await readPost({ deep: !!msg.deep, me: msg.me })) };
       case 'clickLink': return clickLinkAsync(msg.hrefIncludes);
+      case 'openSub': return openSub(String(msg.name ?? ''), msg.prefer);
+      case 'goBack': return goBack();
+      case 'sortFeed': return sortFeed(String(msg.sort ?? 'rising'));
+      case 'searchFor': return searchFor(String(msg.q ?? ''), !!msg.here);
+      case 'searchResults': return searchResults();
       case 'upvote': return upvote(msg.scope, msg.permalink);
       case 'join': return join();
       case 'dm': return dm(msg.text);
@@ -564,6 +704,20 @@ function standDownForBridge() {
   }).observe(document.documentElement, { attributes: true, attributeFilter: [BRIDGE_MARK] });
 }
 
+/** The Reddit account this browser is signed in as ('' when signed out), asked as the page itself: Firefox's `content.fetch` sends the
+ *  request with the page's origin and cookies, so Reddit sees an ordinary request from reddit.com, not one from an extension. */
+async function whoAmI(): Promise<{ ok: boolean; name?: string; error?: string }> {
+  try {
+    const f: typeof fetch = (globalThis as any).content?.fetch ?? fetch;
+    const res = await f('/api/me.json?raw_json=1', { credentials: 'include', headers: { Accept: 'application/json' } });
+    if (!res.ok) return { ok: false, error: `Reddit answered ${res.status}` };
+    const j = JSON.parse(await res.text());
+    return { ok: true, name: String(j?.data?.name ?? j?.name ?? '') };
+  } catch (e) {
+    return { ok: false, error: String((e as Error)?.message ?? e) };
+  }
+}
+
 export default defineContentScript({
   matches: ['*://*.reddit.com/*'],
   runAt: 'document_idle',
@@ -575,7 +729,11 @@ export default defineContentScript({
     chrome.storage.onChanged.addListener((ch) => ch.settings && applyPace(ch.settings.newValue as { pace?: number } | undefined));
     chrome.runtime.sendMessage({ type: 'content-ready' }).catch(() => {});
 
+    // The floating Pigeon window: the person's own panel, so it answers even while Loft's agent is driving the page.
+    restoreFloat().catch(() => {});
     chrome.runtime.onMessage.addListener((msg, _sender, send) => {
+      if (msg?.target === 'page' && msg.cmd === 'float-toggle') { toggleFloat().then(() => send({ ok: true, open: isFloatOpen() })); return true; }
+      if (msg?.target === 'page' && msg.cmd === 'me') { whoAmI().then(send); return true; } // read-only: answers even while the agent drives
       if (standDown || msg?.target !== 'page') return;
       handle(msg).then(send);
       return true;
