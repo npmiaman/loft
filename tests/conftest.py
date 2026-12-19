@@ -10,6 +10,9 @@ from pathlib import Path
 import pytest
 import uvicorn
 
+# Agent windows open in Pigeon Browser (engine.pigeon_browser); the suite keeps the plain launch its browser tests were written for.
+os.environ.setdefault("PIGEON_BROWSER", "0")
+
 from pigeon.client import Client
 from pigeon.server import create_app
 

@@ -532,6 +532,24 @@ class RunLock:
         return True
 
 
+def pigeon_browser():
+    """Pigeon Browser's launcher, which opens every agent window (its stronger Camoufox: real focus, live pointer, identity
+    check, per-account hands). Lives in PIGEON_BROWSER_DIR (default ~/Desktop/untitled folder 6). PIGEON_BROWSER=0 uses the
+    plain launch instead (the test suite does, so its browser tests stay as they were)."""
+    if os.environ.get("PIGEON_BROWSER", "1") == "0":
+        return None
+    import sys
+    root = Path(os.environ.get("PIGEON_BROWSER_DIR") or Path.home() / "Desktop" / "untitled folder 6")
+    if str(root) not in sys.path:
+        sys.path.append(str(root))  # appended: Please's own `pigeon` package always wins
+    try:
+        from pigeon_browser import camoufox as pb
+    except ImportError as e:
+        raise PigeonError(500, f"Pigeon Browser not found at {root} ({e}); agents open only in Pigeon Browser. "
+                               "Set PIGEON_BROWSER_DIR to where it is.")
+    return pb
+
+
 @contextmanager
 def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path = PROFILES,
                  log: Callable[[str], None] = print, result: Optional[dict] = None) -> Iterator:
@@ -570,22 +588,39 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
             local.set_version(server_v)
         threading.Thread(target=beat, daemon=True).start()
 
-        from camoufox.sync_api import Camoufox
         expect: dict = {}
-        opts = prepare_launch(info, local.data, headless, seed=str(pid), log=log, expect=expect)
-        from . import extension
-        if extension.addons():  # every profile loads the Pigeon extension
-            opts["addons"] = extension.addons()
-        log(f"launching '{info['name']}'" + (f" via {info['proxy']['server']}" if info.get("proxy") else ""))
+        pb = pigeon_browser()
+        if pb is not None:
+            # Pigeon Browser's window: its patched Camoufox copy (real focus), live pointer, identity check and this account's
+            # own hands. Same data, fingerprint, proxy and extension as below.
+            px = {k: v for k, v in (info.get("proxy") or {}).items() if k in ("server", "username", "password") and v} or None
+            pbinfo = {"os": info.get("os") or host_os(), "canvas": info.get("canvas") or "real",
+                      "fingerprint": info["fingerprint"], "seed": str(pid)}  # Please's seed, so locale and voices stay the same
+            from . import extension
+            # front=False: agents take the Mac's front only for their input, one at a time (pigeon/focus.py).
+            window = pb._open_profile(Path(f"please-{pid}"), local.data, pbinfo, px, None, log, None, None,
+                                      front=False, addons=extension.addons() or None)
+        else:
+            from camoufox.sync_api import Camoufox
+            opts = prepare_launch(info, local.data, headless, seed=str(pid), log=log, expect=expect)
+            from . import extension
+            if extension.addons():  # every profile loads the Pigeon extension
+                opts["addons"] = extension.addons()
+            window = Camoufox(**opts)
+        log(f"launching '{info['name']}'" + (" in Pigeon Browser" if pb is not None else "")
+            + (f" via {info['proxy']['server']}" if info.get("proxy") else ""))
         from .netguard import device_proxy_env
         if device_proxy_env():  # the browser is not affected: a profile's proxy is set on the profile, never taken from the machine
             log(f"note: {', '.join(device_proxy_env()[:3])} is set on this machine; Loft ignores it for browsers (only the profile's proxy applies)")
         err: Optional[BaseException] = None
-        with Camoufox(**opts) as context:
+        with window as context:
             context.pigeon_info = info  # type: ignore[attr-defined]
+            if pb is not None:
+                expect = getattr(context, "pigeon_browser_expect", {}) or {}
             context.pigeon_exit_ip = expect.get("ip", "")  # type: ignore[attr-defined]
             try:  # check the real browser against what its language and exit IP imply; never let the check break a launch
-                context.pigeon_audit = audit_identity(context, expect)  # type: ignore[attr-defined]
+                context.pigeon_audit = (getattr(context, "pigeon_browser_audit", None)  # Pigeon Browser already checked it
+                                        if pb is not None else None) or audit_identity(context, expect)  # type: ignore[attr-defined]
                 bad = [r for r in context.pigeon_audit if not r["ok"]]
                 log("identity consistent with the exit IP and language" if not bad else
                     "WARNING identity mismatch: " + "; ".join(f"{r['signal']} is {r['actual']}, expected {r['expected']}" for r in bad))

@@ -24,6 +24,10 @@ class Bridge:
         self.on_tick = None  # called on every check()/poll, on the thread that owns the browser
         self._shim = (ASSETS / "shim.js").read_text(encoding="utf-8")
         self._script = (ASSETS / "reddit.js").read_text(encoding="utf-8")
+        from ..focus import for_page  # Pigeon Browser windows share the Mac's front: see pigeon/focus.py
+        self.focus = for_page(page)
+        if self.focus is not None:
+            self.focus.stop = lambda: self.stop_flag
 
     def follow_through(self, seconds: float) -> None:
         """Wait like nap(), but keep doing the page's real input meanwhile. A command that leaves the page (open a link, a suggestion,
@@ -158,6 +162,13 @@ class Bridge:
     def _run(self, c: dict, timeout: float) -> Any:
         """Start the command in the page and poll for its result, so a stop request (from another thread, via
         `stop_flag`, or the on-page Stop button) can abort it mid-flight instead of waiting it out."""
+        try:
+            return self._run_inner(c, timeout)
+        finally:
+            if self.focus is not None:
+                self.focus.release()  # reading, waiting and thinking happen with the window behind
+
+    def _run_inner(self, c: dict, timeout: float) -> Any:
         cid = uuid.uuid4().hex
         self.page.evaluate(self._START, [cid, c])
         end = time.time() + timeout
@@ -170,7 +181,11 @@ class Bridge:
             polled = self.page.evaluate(self._POLL, cid)
             r, ops = polled.get("r"), polled.get("q") or []
             if ops:  # the page asked for real input: do it now, tell it, and look again straight away
-                self.page.evaluate(self._DONE, [self._input(o["id"], o["op"]) for o in ops])
+                waited = self.focus.waited if self.focus is not None else 0.0
+                done = [self._input(o["id"], o["op"]) for o in ops]
+                if self.focus is not None:
+                    end += self.focus.waited - waited  # waiting for the person or another agent is not the command being slow
+                self.page.evaluate(self._DONE, done)
                 busy_until = time.time() + 1.5
             if r is not None:
                 if "e" in r:
@@ -195,6 +210,8 @@ class Bridge:
                 self.page.evaluate("() => window.__pigeon.send({target:'page',cmd:'abort'})")
                 raise TimeoutError(f"timed out: {c.get('cmd')}")
             if not ops:
+                if self.focus is not None and self.focus.held and now > busy_until:
+                    self.focus.release()
                 self.nap(0.03 if now < busy_until else 0.12)  # quick while input is flowing, so a move or a key never waits on a poll
 
     # ---- real input ------------------------------------------------------------------------
@@ -217,6 +234,12 @@ class Bridge:
         trusted events (isTrusted) and scrolls from real wheel events. Coordinates are the page's (CSS pixels, viewport)."""
         m, kb = self.page.mouse, self.page.keyboard
         try:
+            if self.focus is not None:
+                from ..focus import _Stopped
+                try:
+                    self.focus.take()  # the front, and only while the person is away from mouse and keyboard
+                except _Stopped:
+                    raise Stop()
             t = op.get("t")
             if t == "path":
                 self._paced(op["pts"], lambda x, y: m.move(float(x), float(y)))
