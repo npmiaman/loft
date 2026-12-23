@@ -24,7 +24,7 @@ function make(): Persona {
     id: Math.random().toString(36).slice(2, 7),
     born: Date.now(),
     tempo: clamp(lognormal(1, 0.18), 0.72, 1.5),
-    typingCps: clamp(lognormal(4.3, 0.3), 2.2, 7.5),
+    typingCps: clamp(lognormal(6.45, 0.3), 3.3, 11.25),
     typoRate: rand(0.004, 0.022),
     scrollSpeed: clamp(lognormal(1, 0.25), 0.6, 1.7),
     scrollChunky: Math.random() < 0.4,
