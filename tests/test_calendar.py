@@ -320,7 +320,8 @@ def test_the_calendar_job_returns_every_items_result(st):
     assert out["out"] == "calendar: 2 of 2 sent" and [r["id"] for r in out["results"]] == [1, 2]
 
 
-def test_a_reply_goes_under_the_comment_in_its_permalink_and_counts_as_a_comment(st):
+def test_a_reply_goes_under_the_comment_in_its_permalink_and_counts_as_a_comment(st, monkeypatch):
+    monkeypatch.setattr(Agent, "wander", lambda self, why, lo=300, hi=900: None)
     b = FakeBridge()
     url = calendar_run.deliver(Agent(b, st, None), [dict(id=4, kind="reply", body="good point",
                                target_url="https://www.reddit.com/r/saas/comments/abc/some_title/def9/")], gap=lambda: 0)[0]
@@ -329,3 +330,11 @@ def test_a_reply_goes_under_the_comment_in_its_permalink_and_counts_as_a_comment
     second = calendar_run.deliver(Agent(FakeBridge(), st, None), [dict(id=5, kind="reply", body="and another",
                                   target_url="https://www.reddit.com/r/saas/comments/abc/t/ghi1/")], gap=lambda: 0)[0]
     assert second["status"] == "done"
+
+
+def test_a_comment_has_5_to_15_minutes_of_scrolling_before_it_and_after_the_last_one(st):
+    a = FakeAgent(st)
+    a.wander = lambda why: a.calls.append(("wander", why))
+    calendar_run.deliver(a, [ITEMS[0], ITEMS[2]], gap=lambda: 0)
+    assert [c[0] if c[0] != "wander" else c[1] for c in a.calls] == [
+        "before commenting", "comment", "before commenting", "reply", "after commenting"]

@@ -109,6 +109,9 @@ DELIVER = {"comment": _comment, "reply": lambda a, it: a.reply_to_url(it.get("ta
            "post": _post, "dm": _dm}
 
 
+WANDER = ("comment", "reply")
+
+
 def deliver(agent, items: list[dict], gap=lambda: clamp(lognormal(90, 0.5), 40, 300)) -> list[dict]:
     """Send each item in turn, a person's pause between them. Never raises for one item; a Stop (the person pressed Stop, or a rate
     limit/captcha ended the session) leaves the rest for a later evening."""
@@ -125,7 +128,9 @@ def deliver(agent, items: list[dict], gap=lambda: clamp(lognormal(90, 0.5), 40, 
             continue
         try:
             agent.b.check()
-            if sent_any:
+            if it["kind"] in WANDER and hasattr(agent, "wander"):
+                agent.wander("before commenting")  # 5-15 min of scrolling before each comment, in place of the short gap
+            elif sent_any:
                 agent.b.wait(gap())
             url = DELIVER[it["kind"]](agent, it) or ""
             _remember(agent.st, iid, url)
@@ -137,9 +142,14 @@ def deliver(agent, items: list[dict], gap=lambda: clamp(lognormal(90, 0.5), 40, 
             out += [dict(id=x.get("id"), status="retry", error="session stopped" if human else str(e) or "rate limit or captcha")
                     for x in items[n:]]
             agent.stopped = getattr(agent, "stopped", False) or human
-            break
+            return out  # stopped: no scrolling after
         except Exception as e:
             st = _classify(e)
             agent.st.log("warn" if st == "retry" else "error", f"calendar {it['kind']} #{iid}: {e}")
             out.append(dict(id=it.get("id"), status=st, error=str(e)))
+    if any(o["status"] == "done" and k in WANDER for o, k in zip(out, [x.get("kind") for x in items])) and hasattr(agent, "wander"):
+        try:
+            agent.wander("after commenting")
+        except Exception:
+            pass  # the comments are out; a Stop now changes nothing
     return out

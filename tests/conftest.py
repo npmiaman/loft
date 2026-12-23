@@ -52,6 +52,16 @@ def _no_extension_gate(monkeypatch):
     monkeypatch.setenv("PIGEON_MAX_LIVE_PROFILES", "50")  # the plan's browser allowance (default 2) isn't what most tests are about
 
 
+@pytest.fixture(autouse=True)
+def _no_live_calendar(monkeypatch):
+    """A test that builds the desktop must never touch this Mac's real NestCRM queue (~/.loft/calendar-queue.json): make_calendar()
+    used to read the real config.json, connect to NestCRM and put the live sessions' 'sending' items back in the queue."""
+    import pigeon.calendar as _cal
+    real = _cal.config
+    monkeypatch.setattr(_cal, "config", lambda env=None, home=None: real(env, home) | {"token": ""} if env is None and home is None
+                        else real(env, home))
+
+
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

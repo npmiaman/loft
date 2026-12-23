@@ -239,6 +239,41 @@ class Agent:
                 self.maybe_upvote("comment", cid, authors.get(cid, ""))
             self._back_to_listing(last=p is ranked[-1][0])
 
+    def wander(self, why: str, lo: float = 300, hi: float = 900) -> None:
+        """Before and after a comment, scroll around Reddit like a person for a random 5-15 minutes (founder): the home feed or one of
+        the account's own subs, read a couple of posts, back, again, until the time is spent. Nothing is written or scored here."""
+        try:
+            self._wander(why, random.uniform(lo, hi))
+        except Stop:
+            raise
+        except Exception as e:  # scrolling is never a reason to skip or fail the comment
+            self.st.log("warn", f"wander {why}: {e}")
+
+    def _wander(self, why: str, secs: float) -> None:
+        end = time.time() + secs
+        self.st.log("info", f"Scrolling around for {secs / 60:.0f} min {why}")
+        self.record("action.browse", f"wander {secs / 60:.0f} min {why}")
+        while time.time() < end - 30:
+            self.b.check()
+            sub = self.pick_subreddit() if random.random() < 0.6 else None
+            name = sub["name"] if sub else "home"
+            try:
+                self.b.hud("🕊 Scrolling around" + (f" <b>r/{name}</b>" if sub else ""))
+                if sub:
+                    self.b.open_sub(name)
+                else:
+                    self.b.navigate(f"{REDDIT}/")
+                left = max(18, min(85, end - time.time()))
+                br = self.b.cmd({"cmd": "browse", "maxPosts": 25, "seconds": round(clamp(lognormal(36, 0.35), 18, left))}, 300)
+                posts = br.get("posts") or []
+                if posts and end - time.time() > 60:
+                    self._browse_like_a_person(name, posts)
+            except Stop:
+                raise
+            except Exception as e:  # a page that didn't load is no reason to skip the comment
+                self.st.log("warn", f"wander on {name}: {e}")
+                self.b.wait(min(20, max(1, end - time.time())))
+
     def _back_to_listing(self, last: bool) -> None:
         """Done with a post: back to the feed it came from (Reddit's back arrow, or the browser's), as a person does before opening the
         next one, instead of jumping straight from post to post. After the last post of a visit, usually back as well."""

@@ -695,7 +695,9 @@ def run_browser_op(agent, name: str, args: dict | None = None) -> dict:
         agent.send_lead_now(a["username"])
         return {"out": f"sent to u/{a['username']}"}
     if name == "post":
+        agent.wander("before commenting")
         agent.post_opportunity(a["id"])
+        agent.wander("after commenting")
         return {"out": "comment posted"}
     if name == "replies":
         n = agent.check_replies()
