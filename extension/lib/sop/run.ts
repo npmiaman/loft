@@ -8,6 +8,12 @@ import type { AgentState, PostData, WarmupCounts, WarmupDaily, WarmupItem, Warmu
 import { draftWarmupComment, draftWarmupPost, fetchKarma, fetchRules, pickTargets, type WriteCtx } from './compile';
 import { emptyQuota, lastDay, localDate, pickSub, planStatus, remainingOf, rollTargets, subsForToday, type PlanStatus, type SubTarget } from './plan';
 
+/** How long a typed action may take: the hands type like a person (2.2 to 7.5 chars/s plus pauses, typos and a proofread),
+ *  so a fixed limit cut long drafts off mid-typing and they were never sent. About 0.75 s a character covers the slowest
+ *  persona; the base stays the floor for short texts. Same rule as typing_timeout in pigeon/agent/agent.py. */
+export const typingTimeoutMs = (text: string | undefined, baseMs: number) =>
+  Math.min(Math.max(baseMs, 90_000 + 750 * (text?.length ?? 0)), 1_800_000);
+
 export interface Io {
   check(): void;
   wait(ms: number): Promise<void>;
@@ -60,14 +66,14 @@ export async function publishItem(io: Io, item: WarmupItem): Promise<{ ok: boole
     if (!item.postUrl) return { ok: false, error: 'No thread URL on this comment.' };
     await io.navigate(item.postUrl);
     await io.hud(`🕊 Commenting in <b>r/${item.subreddit}</b>`);
-    const r = await io.cmd<{ ok: boolean; error?: string }>({ cmd: 'postComment', text: item.body }, 180_000);
+    const r = await io.cmd<{ ok: boolean; error?: string }>({ cmd: 'postComment', text: item.body }, typingTimeoutMs(item.body, 180_000));
     return r.ok ? { ok: true } : { ok: false, error: r.error ?? 'Comment failed' };
   }
   await io.navigate(`https://www.reddit.com/r/${encodeURIComponent(item.subreddit)}/submit/?type=TEXT`);
   await io.hud(`🕊 Posting in <b>r/${item.subreddit}</b>`);
   const r = await io.cmd<{ ok: boolean; code?: string; error?: string; errors?: string[] }>(
     { cmd: 'submitPost', title: item.title ?? '', body: item.body },
-    240_000,
+    typingTimeoutMs((item.title ?? '') + item.body, 240_000),
   );
   if (!r.ok) return { ok: false, error: [r.error, ...(r.errors ?? [])].filter(Boolean).join(' · ') || 'Post failed' };
   const end = Date.now() + 25_000; // a successful submit redirects to the new thread

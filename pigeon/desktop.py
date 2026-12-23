@@ -425,6 +425,9 @@ def make_app() -> FastAPI:
         The browser reports the proxy it was launched with (its session status) and the exit IP it measured at launch."""
         from . import engine
         px = (client().profile(pid) or {}).get("proxy")
+        if not px and home_ip_ok(pid):  # the person chose this machine's IP for this one account (cadence_launch allowed it)
+            control.request(pid, "GET", "/pigeon/status", timeout=10)  # it answers: the session is up
+            return None
         if not px:
             return "the profile has no proxy"
         net = (control.request(pid, "GET", "/pigeon/status", timeout=10) or {}).get("network") or {}

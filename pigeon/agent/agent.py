@@ -19,6 +19,13 @@ REDDIT = "https://www.reddit.com"
 _TIME = re.compile(r"\b\d+\s*(s|m|h|d|w|mo|y)\b|\b(yesterday|just now|now|today)\b", re.I)
 
 
+
+def typing_timeout(text: str, base: float) -> float:
+    """How long a typed action may take. The hands type like a person (persona.ts: 2.2 to 7.5 chars/s, plus thinking pauses,
+    typos and a proofread), so a fixed limit cut long drafts off mid-typing and they were never sent (Leap2, 23 Dec: 911 chars
+    against 180 s). About 0.75 s a character covers the slowest persona; the base stays the floor for short texts."""
+    return min(max(base, 90 + 0.75 * len(text or "")), 1800)
+
 def room_replied(text: str, unread: bool, lead: dict) -> bool:
     """Did the person answer? Judged from a chat-list row, without relying on an unread badge: the row names them, and its
     preview isn't our own message ("You: ..." or our text), so they spoke last. Read or unread."""
@@ -310,11 +317,11 @@ class Agent:
         self.st.log("info", f"DMing u/{u}")
         self.b.hud(f"🕊 Messaging <b>u/{u}</b>")
         self.b.navigate(f"{REDDIT}/user/{u}/")
-        res = self.b.cmd({"cmd": "dm", "text": lead["message"]}, 240)
+        res = self.b.cmd({"cmd": "dm", "text": lead["message"]}, typing_timeout(lead["message"], 240))
         if not res.get("ok") and res.get("code") == "no-chat-button":
             self.st.log("info", "No chat button; trying the message-compose page")
             self.b.navigate(f"{REDDIT}/message/compose/?to={u}")
-            res = self.b.cmd({"cmd": "dm", "text": lead["message"]}, 240)
+            res = self.b.cmd({"cmd": "dm", "text": lead["message"]}, typing_timeout(lead["message"], 240))
         if res.get("ok"):
             self.fails = 0
             self.st.patch_lead(u, status="sent", sent_at=time.time(), error=None)
@@ -822,10 +829,10 @@ class Agent:
         self.st.log("info", f"Replying to u/{u}")
         self.b.hud(f"🕊 Replying to <b>u/{u}</b>")
         self.b.navigate(f"{REDDIT}/user/{u}/")
-        res = self.b.cmd({"cmd": "dm", "text": text}, 240)
+        res = self.b.cmd({"cmd": "dm", "text": text}, typing_timeout(text, 240))
         if not res.get("ok") and res.get("code") == "no-chat-button":
             self.b.navigate(f"{REDDIT}/message/compose/?to={u}")
-            res = self.b.cmd({"cmd": "dm", "text": text}, 240)
+            res = self.b.cmd({"cmd": "dm", "text": text}, typing_timeout(text, 240))
         if not res.get("ok"):
             err = res.get("error") or res.get("code")
             self.st.bump("errors")
@@ -872,7 +879,7 @@ class Agent:
             self.b.ready()
             self.st.log("info", f"Posting comment in r/{o['subreddit']}")
             self.b.navigate(o["post_url"])
-            r = self.b.cmd({"cmd": "postComment", "text": o["draft"]}, 180)
+            r = self.b.cmd({"cmd": "postComment", "text": o["draft"]}, typing_timeout(o["draft"], 180))
             ok = bool(r.get("ok"))
             o["status"] = "posted" if ok else "failed"
             if ok:
@@ -921,7 +928,7 @@ class Agent:
             self.st.log("info", f"Replying to a comment in r/{sub}")
             self.b.hud(f"🕊 Replying in <b>r/{sub}</b>")
             self.b.navigate(permalink)
-            res = self.b.cmd({"cmd": "replyToComment", "commentId": cid, "text": text}, 180)
+            res = self.b.cmd({"cmd": "replyToComment", "commentId": cid, "text": text}, typing_timeout(text, 180))
             ok = bool(res.get("ok"))
             if not ok:
                 code, err = res.get("code"), res.get("error") or res.get("code")
@@ -1122,7 +1129,7 @@ class Agent:
         self.st.log("info", f"Replying to u/{e['author']} in r/{e['subreddit']}")
         self.b.hud(f"🕊 Replying to <b>u/{e['author']}</b>")
         self.b.navigate(e["context_url"])
-        res = self.b.cmd({"cmd": "replyToComment", "commentId": e["comment_id"], "text": text}, 180)
+        res = self.b.cmd({"cmd": "replyToComment", "commentId": e["comment_id"], "text": text}, typing_timeout(text, 180))
         self.b.hud("")
         if not res.get("ok"):
             err = res.get("error") or res.get("code")
@@ -1240,7 +1247,7 @@ class Agent:
             self.b.hud(f"🕊 Posting in <b>r/{sub}</b>")
             self.b.navigate(f"{REDDIT}/r/{sub}/submit?type=TEXT")
             try:
-                r = self.b.cmd({"cmd": "submitPost", "title": i["title"], "body": i["body"]}, 300)
+                r = self.b.cmd({"cmd": "submitPost", "title": i["title"], "body": i["body"]}, typing_timeout(i["title"] + i["body"], 300))
             except Stop:
                 raise
             except Exception as e:  # the click can navigate away before we read the answer; the redirect is the real proof

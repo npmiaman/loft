@@ -10,7 +10,7 @@ import { engage, rankForComment, readSummary, wanderPick } from './reader/thread
 import { browserDeps as realDeps } from './scout/browser-deps';
 import { fetchRules } from './sop/compile';
 import { planStatus } from './sop/plan';
-import { commitItem, getWarmup, runWarmup, type Io } from './sop/run';
+import { commitItem, getWarmup, runWarmup, typingTimeoutMs, type Io } from './sop/run';
 import type { AgentState, CommentData, DmResult, Lead, PostData, Product, ReadMeta, RunMode, Settings, Subreddit } from './types';
 
 class Stop extends Error {}
@@ -369,11 +369,11 @@ async function sendDm(lead: Lead): Promise<void> {
   store.log('info', `DMing u/${lead.username}`);
   await hud(`🕊 Messaging <b>u/${lead.username}</b>`);
   await navigate(`https://www.reddit.com/user/${encodeURIComponent(lead.username)}/`);
-  let res = await cmd<DmResult>({ cmd: 'dm', text: lead.message }, 240_000);
+  let res = await cmd<DmResult>({ cmd: 'dm', text: lead.message }, typingTimeoutMs(lead.message, 240_000));
   if (!res.ok && res.code === 'no-chat-button') {
     store.log('info', 'No chat button; trying the message-compose page');
     await navigate(`https://www.reddit.com/message/compose/?to=${encodeURIComponent(lead.username)}`);
-    res = await cmd<DmResult>({ cmd: 'dm', text: lead.message }, 240_000);
+    res = await cmd<DmResult>({ cmd: 'dm', text: lead.message }, typingTimeoutMs(lead.message, 240_000));
   }
   if (res.ok) {
     consecutiveFails = 0;
@@ -573,7 +573,7 @@ export async function postOpportunity(id: string) {
     store.log('info', `Posting comment in r/${o.subreddit}`);
     await navigate(o.postUrl);
     await hud(`🕊 Commenting in <b>r/${o.subreddit}</b>`);
-    const r = await cmd<{ ok: boolean; error?: string }>({ cmd: 'postComment', text: o.draft }, 180_000);
+    const r = await cmd<{ ok: boolean; error?: string }>({ cmd: 'postComment', text: o.draft }, typingTimeoutMs(o.draft, 180_000));
     await store.set('opportunities', (await store.get('opportunities')).map((x) => (x.id === id ? { ...x, status: r.ok ? 'posted' : 'failed' } : x)));
     if (!r.ok) throw new Error(r.error ?? 'Comment failed');
     store.log('ok', `Comment posted in r/${o.subreddit}`);

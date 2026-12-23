@@ -182,8 +182,13 @@ class Calendar:
             if it["state"] != "sending" or it["pid"] != pid:
                 continue
             r = by.get(iid) or dict(status="retry", error="no result from the browser")
+            gap = re.search(r"leave at least (\d+) min between", r.get("error") or "")
             if r["status"] in ("done", "failed"):
                 it.update(state=r["status"], url=r.get("url", ""), error=r.get("error", ""), ended=now, reported=False)
+            elif gap:  # the playbook's spacing after the comment just posted: the item isn't at fault, so later today, and the try doesn't count
+                it.update(state="queued", error=r["error"], tries=max(0, it["tries"] - 1),
+                          run_at=now + (int(gap.group(1)) + random.uniform(10, 30)) * 60)
+                self.log(f"calendar: #{iid} waits for the gap between comments; at {time.strftime('%H:%M', time.localtime(it['run_at']))}")
             elif it["tries"] >= MAX_TRIES:
                 it.update(state="failed", error=f"gave up after {it['tries']} sessions: {r.get('error', '')}", ended=now, reported=False)
             else:

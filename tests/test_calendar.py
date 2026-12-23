@@ -130,6 +130,19 @@ def test_a_session_reports_what_went_out_and_puts_the_rest_on_a_later_evening_th
     assert q.items()["2"]["state"] == "failed" and q.reports[-1]["id"] == 2 and q.reports[-1]["status"] == "failed"
 
 
+def test_an_item_held_only_by_the_gap_between_comments_goes_later_the_same_day_and_keeps_its_tries(tmp_path):
+    q = Q(tmp_path, [item(1), item(2)])
+    q.c.poll(force=True)
+    q.t = max(i["run_at"] for i in q.items().values())
+    q.c.take(11)
+    q.c.finish(11, [dict(id=1, status="done", url="u"),
+                    dict(id=2, status="retry", error="last comment was 0 min ago: leave at least 75 min between comments")])
+    two = q.items()["2"]
+    assert two["state"] == "queued" and two["tries"] == 0
+    assert q.t + 85 * 60 <= two["run_at"] <= q.t + 105 * 60
+    assert [r["id"] for r in q.reports] == [1]
+
+
 def test_a_report_nestcrm_did_not_get_is_sent_again_later(tmp_path):
     q = Q(tmp_path, [item(1)])
     q.c.poll(force=True)
