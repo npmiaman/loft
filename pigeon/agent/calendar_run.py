@@ -1,8 +1,7 @@
 """Deliver one account's calendar items (published in NestCRM) in one browser session: the `calendar` browser job.
 
-The calendar overrides the warm-up campaign's daily plan (the person chose what goes out and on which day), but never Pigeon's hard
-ceilings (campaign.CEILING; a reply counts as a comment), a sub's playbook (communities.guard), a pause after a rate limit or captcha,
-or the team claim that keeps two of our accounts out of the same thread. Each item comes back as one result:
+The calendar is what the person chose to send, so it goes out unguarded: no daily ceilings, no sub playbook (communities.guard), no
+pause after a rate limit or captcha, no team claim, no DM rules (founder, 24 Dec 2026). Each item comes back as one result:
   done    it went out (url: where)
   failed  it can't go out as written, or the team already did it: retrying wouldn't help (error says why)
   retry   not now (a cap, a pause, dead hours, a network wobble): the desktop side tries it again the next evening
@@ -15,7 +14,6 @@ import time
 from pathlib import Path
 
 from .. import communities
-from . import campaign
 from .bridge import Stop, clamp, lognormal
 
 KINDS = ("comment", "reply", "post", "dm")
@@ -63,7 +61,7 @@ def _comment(agent, it: dict) -> str:
                                           draft=(it.get("body") or "").strip(), why="NestCRM calendar", status="pending",
                                           created_at=time.time(), snippet=""))
     agent.st.save()
-    agent.post_opportunity(oid, cap=campaign.CEILING["comment"])
+    agent.post_opportunity(oid, guards=False)
     return url
 
 
@@ -77,7 +75,7 @@ def _post(agent, it: dict) -> str:
     agent.st.post_ideas.insert(0, dict(id=iid, subreddit=sub, title=it["title"].strip(), body=(it.get("body") or "").strip(),
                                        angle="NestCRM calendar", written_by="claude"))
     agent.st.save()
-    return agent.submit_idea(iid, cap=campaign.CEILING["post"])
+    return agent.submit_idea(iid, guards=False)
 
 
 def _dm(agent, it: dict) -> str:
@@ -86,10 +84,6 @@ def _dm(agent, it: dict) -> str:
     if not u or not text:
         raise RuntimeError("a DM needs a username and a message: one is empty")
     st, d = agent.st, agent.st.get_daily()
-    if d["paused_until"] > time.time():
-        raise RuntimeError("DMs are paused on this account (rate limit or captcha)")
-    if d["count"] >= campaign.CEILING["dm"]:
-        raise RuntimeError(f"daily DM ceiling reached ({d['count']}/{campaign.CEILING['dm']})")
     if d["next_dm_at"] > time.time():
         agent.b.wait(min(d["next_dm_at"] - time.time(), 300))
     lead = st.get_lead(u) or dict(username=u, subreddit=(it.get("sub") or "")[:40], post_url=it.get("target_url") or "",
@@ -97,7 +91,7 @@ def _dm(agent, it: dict) -> str:
                                   source="calendar", created_at=time.time())
     lead.update(message=text, status="ready", error=None)
     st.put_lead(lead)
-    agent.send_dm(lead)
+    agent.send_dm(lead, guards=False)
     after = st.get_lead(u) or {}
     if after.get("status") != "sent":
         raise RuntimeError(after.get("error") or f"DM to u/{u} not sent ({after.get('status')})")
@@ -105,7 +99,7 @@ def _dm(agent, it: dict) -> str:
 
 
 DELIVER = {"comment": _comment, "reply": lambda a, it: a.reply_to_url(it.get("target_url") or "", it.get("body") or "",
-                                                                       cap=campaign.CEILING["comment"]),
+                                                                       guards=False),
            "post": _post, "dm": _dm}
 
 

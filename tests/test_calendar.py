@@ -269,15 +269,15 @@ class FakeAgent:
         if kind in self.fail:
             raise self.fail[kind]
 
-    def post_opportunity(self, oid, cap=None):
-        self._go("comment", oid, cap=cap)
+    def post_opportunity(self, oid, cap=None, guards=True):
+        self._go("comment", oid, cap=cap, guards=guards)
 
-    def submit_idea(self, iid, force=False, cap=None):
-        self._go("post", iid, cap=cap)
+    def submit_idea(self, iid, force=False, cap=None, guards=True):
+        self._go("post", iid, cap=cap, guards=guards)
         return "https://www.reddit.com/r/saas/comments/new/"
 
-    def reply_to_url(self, url, text, cap=None):
-        self._go("reply", url, text, cap=cap)
+    def reply_to_url(self, url, text, cap=None, guards=True):
+        self._go("reply", url, text, cap=cap, guards=guards)
         return url
 
 
@@ -286,11 +286,11 @@ ITEMS = [dict(id=1, kind="comment", target_url="https://www.reddit.com/r/saas/co
          dict(id=3, kind="reply", target_url="https://www.reddit.com/r/saas/comments/abc/x/c1/", body="yo")]
 
 
-def test_each_kind_goes_out_under_the_hard_ceiling_not_the_warm_up_number(st):
+def test_each_kind_goes_out_unguarded(st):
     a = FakeAgent(st)
     res = calendar_run.deliver(a, ITEMS, gap=lambda: 0)
     assert [r["status"] for r in res] == ["done", "done", "done"]
-    assert [c[2]["cap"] for c in a.calls] == [campaign.CEILING["comment"], campaign.CEILING["post"], campaign.CEILING["comment"]]
+    assert [c[2]["guards"] for c in a.calls] == [False, False, False]
     assert st.opportunities[0]["id"] == "cal1" and st.post_ideas[0]["subreddit"] == "saas"
 
 
@@ -326,7 +326,7 @@ def test_a_reply_goes_under_the_comment_in_its_permalink_and_counts_as_a_comment
     url = calendar_run.deliver(Agent(b, st, None), [dict(id=4, kind="reply", body="good point",
                                target_url="https://www.reddit.com/r/saas/comments/abc/some_title/def9/")], gap=lambda: 0)[0]
     assert url["status"] == "done" and b.sent("replyToComment") == [{"cmd": "replyToComment", "commentId": "def9", "text": "good point"}]
-    assert st.get_daily()["comments"] == 1  # over the account's own cap of 1 next time? the ceiling (12) is what binds
+    assert st.get_daily()["comments"] == 1  # over the account's own cap of 1 next time? the calendar has no cap
     second = calendar_run.deliver(Agent(FakeBridge(), st, None), [dict(id=5, kind="reply", body="and another",
                                   target_url="https://www.reddit.com/r/saas/comments/abc/t/ghi1/")], gap=lambda: 0)[0]
     assert second["status"] == "done"

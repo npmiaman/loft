@@ -313,8 +313,12 @@ class Agent:
             self.st.log("info", {"draft": "Draft ready for approval", "ready": "Message ready",
                                  "skipped": "Skipped (team already contacted)"}[status] + f": u/{l['username']}")
 
-    def send_dm(self, lead: dict) -> None:
+    def send_dm(self, lead: dict, guards: bool = True) -> None:
+        """guards=False (the NestCRM calendar): no already-messaged check, no client DM rules, no team claim."""
         u = lead["username"]
+        if not guards:
+            self._send_dm(lead)
+            return
         if self.st.contacted.get(u.lower()) is not None:  # this account already messaged them (maybe before a Clear)
             self.st.patch_lead(u, status="skipped", error="this account already messaged them")
             self.st.log("info", f"Skipped u/{u}: already messaged from this account")
@@ -882,24 +886,26 @@ class Agent:
                            thread=[*(lead.get("thread") or []), {"who": "us", "text": text, "at": time.time()}])
         self.st.log("ok", f"Replied to u/{u}")
 
-    def post_opportunity(self, oid: str, cap: int | None = None) -> None:
+    def post_opportunity(self, oid: str, cap: int | None = None, guards: bool = True) -> None:
+        """guards=False (the NestCRM calendar): no playbook guard, daily cap, pause or team claim."""
         o = next((x for x in self.st.opportunities if x["id"] == oid), None)
         if not o:
             raise RuntimeError("Opportunity not found")
         if not (o.get("draft") or "").strip():
             raise RuntimeError("This comment hasn't been written yet: write it with opportunity_edit first.")
-        try:  # the sub's playbook: what may be said, how much, when, and whether the product may be named yet
-            communities.guard(self.st, o["subreddit"], o["draft"], "comment", o.get("title", ""))
-        except communities.Blocked as b:
-            if b.rewrite:  # back to Claude with the reason (needs_words asks for it again)
-                o.update(rejected=dict(draft=o["draft"], why=str(b)), draft="")
-                self.st.save()
-            raise
-        g = governor.check_comment(self.st, cap=cap)
-        if not g["ok"]:
-            raise RuntimeError(g["reason"])
+        if guards:
+            try:  # the sub's playbook: what may be said, how much, when, and whether the product may be named yet
+                communities.guard(self.st, o["subreddit"], o["draft"], "comment", o.get("title", ""))
+            except communities.Blocked as b:
+                if b.rewrite:  # back to Claude with the reason (needs_words asks for it again)
+                    o.update(rejected=dict(draft=o["draft"], why=str(b)), draft="")
+                    self.st.save()
+                raise
+            g = governor.check_comment(self.st, cap=cap)
+            if not g["ok"]:
+                raise RuntimeError(g["reason"])
         claim = None
-        if self.central:  # one comment per thread across all our accounts
+        if self.central and guards:  # one comment per thread across all our accounts
             try:
                 claim = self.central.claim("comment", o["post_url"], subreddit=o["subreddit"], title=o["title"],
                                            body=o["draft"], url=o["post_url"])
@@ -933,10 +939,11 @@ class Agent:
             if claim:
                 self.central.finish(claim, "done" if ok else "failed", "" if ok else (o.get("error") or "not posted"))
 
-    def reply_to_url(self, permalink: str, text: str, cap: int | None = None) -> str:
+    def reply_to_url(self, permalink: str, text: str, cap: int | None = None, guards: bool = True) -> str:
         """Reply under any comment, by its permalink (the calendar's 'reply' kind: a comment someone else wrote, in someone else's
         thread). The same guards as a top-level comment: the sub's playbook (as a comment, so its caps and hours count), the daily
-        comment cap and pause, and one of our accounts per thread (the team claim). Returns the permalink answered."""
+        comment cap and pause, and one of our accounts per thread (the team claim); guards=False (the NestCRM calendar) skips all of them.
+        Returns the permalink answered."""
         m = re.search(r"/r/([^/]+)/comments/([^/?#]+)/(?:comment/|[^/?#]+/)([a-z0-9]+)", permalink or "")
         if not is_reddit_url(permalink or "") or not m:
             raise RuntimeError("a reply needs a reddit.com comment permalink (…/comments/POST/SLUG/COMMENT/)")
@@ -944,13 +951,14 @@ class Agent:
         text = (text or "").strip()
         if not text:
             raise RuntimeError("The reply is empty.")
-        communities.guard(self.st, sub, text, "comment")  # not "reply": that kind is for people who engaged with us first
-        g = governor.check_comment(self.st, cap=cap)
-        if not g["ok"]:
-            raise RuntimeError(g["reason"])
+        if guards:
+            communities.guard(self.st, sub, text, "comment")  # not "reply": that kind is for people who engaged with us first
+            g = governor.check_comment(self.st, cap=cap)
+            if not g["ok"]:
+                raise RuntimeError(g["reason"])
         thread = f"{REDDIT}/r/{sub}/comments/{post}/"
         claim = None
-        if self.central:
+        if self.central and guards:
             try:
                 claim = self.central.claim("comment", thread, subreddit=sub, title="", body=text, url=permalink)
             except Unreachable as e:
@@ -1243,11 +1251,12 @@ class Agent:
         return added
 
     # ---------------------------------------------------------------- submit a post
-    def submit_idea(self, iid: str, force: bool = False, cap: int | None = None) -> str:
+    def submit_idea(self, iid: str, force: bool = False, cap: int | None = None, guards: bool = True) -> str:
         """Post one idea as a text post: on request, or from a campaign session when it is one Claude wrote and today's phase
         allows a post (never a model-generated idea on its own). Guarded by
         the daily post cap, the subreddit's rules risk, the team's claim on the title and the team's post limits.
-        Success is judged by Reddit redirecting to the new thread, never by the click. Returns the post's URL."""
+        guards=False (the NestCRM calendar) skips all of those. Success is judged by Reddit redirecting to the new thread, never by the
+        click. Returns the post's URL."""
         i = next((x for x in self.st.post_ideas if x["id"] == iid), None)
         if not i:
             raise RuntimeError("post idea not found (see `pigeon agent ideas ID`)")
@@ -1267,8 +1276,9 @@ class Agent:
         cap = self.s["posts_per_day"] if cap is None else cap  # the calendar passes Pigeon's hard ceiling instead
         if d.get("posts", 0) >= cap and not force:
             raise RuntimeError(f"daily post cap reached ({d.get('posts', 0)}/{cap}); --force overrides")
+        force = force or not guards
         claim = None
-        if self.central:
+        if self.central and guards:
             try:
                 claim = self.central.claim("post", i["title"], subreddit=sub, title=i["title"], body=i["body"])
             except Unreachable as e:
