@@ -317,6 +317,13 @@ def make_app() -> FastAPI:
         keep = {k: v for k, v in r.headers.items() if k.lower() in ("content-type", "cache-control")}
         return Response(r.content, r.status_code, keep)
 
+    @app.post("/api/telemetry/notice")
+    def telemetry_notice():
+        """The dashboard's first-run analytics notice was dismissed: session replay may start from here on."""
+        an.mark_notice_seen()
+        an.track("telemetry_notice_acknowledged")
+        return {"ok": True}
+
     @app.post("/api/telemetry/opt")
     def telemetry_opt(body: dict):
         on = bool(body.get("enabled"))

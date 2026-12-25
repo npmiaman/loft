@@ -28,6 +28,12 @@ The design follows Donut Browser, but none of its code is used, so the AGPL does
 | **Desktop app** | A native window (pywebview) built with PyInstaller for macOS, Windows and Linux |
 | **Reddit agent** | An outreach agent that runs inside each account, with a shared team memory so accounts never double up, a one-at-a-time multi-account launcher, and a full panel per session. See [The agent](#the-agent-reddit-outreach-inside-every-browser-session) |
 
+## Usage analytics
+
+Pigeon sends usage analytics (screens, clicks, jobs, errors and dashboard session recordings with typed fields hidden) to PostHog, linked
+to your account once you sign in. Message text, proxies, cookies, fingerprints, keys and Reddit usernames are never sent. The dashboard
+says so the first time you open it. Turn it off in Settings, under Privacy, or with `PIGEON_TELEMETRY=0`. Details: [docs/PRIVACY.md](docs/PRIVACY.md).
+
 ## Quick start (from source)
 
 ```bash

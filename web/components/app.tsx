@@ -3,6 +3,7 @@ import * as React from "react";
 import { page, restoreBasePage, setBasePage, track, trackFirstAction } from "@/lib/analytics";
 import { api, classifyError } from "@/lib/api";
 import { PigeonProvider } from "@/lib/store";
+import { AnalyticsNotice } from "./analytics-notice";
 import { AccountsPage } from "./accounts/accounts-page";
 import { Login } from "./login";
 import { AuthPage } from "./ui/auth-page";
@@ -144,6 +145,7 @@ function Signed() {
       {!s.has_key ? <NoKey /> : tab === "accounts" ? <AccountsPage /> : tab === "review" ? <ReviewPage />
         : tab === "activity" ? <ActivityPage /> : tab === "team" ? <TeamPage tab={teamTab} onTab={openTeam} /> : <OverviewPage />}
     </fieldset></Shell>
+    <AnalyticsNotice />
     <SettingsDialog section={settings} onSection={(x) => { track("settings_section_changed", { section: x }); setSettings(x); window.history.replaceState(null, "", `#settings/${x}`); }} onClose={closeSettings} /></NavCtx.Provider>
   );
 }

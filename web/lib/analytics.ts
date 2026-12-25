@@ -13,6 +13,7 @@ export type TelemetryConfig = {
   group_properties?: { team?: Record<string, unknown> } | null;
   super?: Record<string, unknown> | null;
   replay?: boolean;
+  notice_seen?: boolean;
 };
 
 type PostHogClient = typeof import("posthog-js").default;
@@ -286,6 +287,21 @@ export async function setAnalyticsOpt(next: boolean): Promise<{ ok: boolean; ena
     try { ph.opt_in_capturing(); } catch { /* ignore */ }
   }
   return { ok: true, enabled: ready, has_key: !!lastCfg?.key };
+}
+
+/** True when analytics is on and the person hasn't yet seen the first-run notice (session replay waits for it). */
+export async function needsAnalyticsNotice(): Promise<boolean> {
+  await initAnalytics();
+  return !!(enabled && lastCfg && !lastCfg.notice_seen);
+}
+
+/** The first-run notice was dismissed: remember it and start session replay (inputs stay masked). */
+export async function acknowledgeAnalyticsNotice(): Promise<void> {
+  try {
+    await api("POST", "/telemetry/notice");
+    if (lastCfg) lastCfg.notice_seen = true;
+    if (enabled && ph) ph.startSessionRecording();
+  } catch { /* analytics must never throw */ }
 }
 
 export function isAnalyticsEnabled(): boolean {

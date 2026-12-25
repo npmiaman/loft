@@ -9,7 +9,7 @@ import pytest
 CHROMIUM = os.environ.get("PIGEON_TEST_CHROMIUM")
 pytestmark = pytest.mark.skipif(not CHROMIUM, reason="set PIGEON_TEST_CHROMIUM=/path/to/chrome to run the UI smoke test")
 
-UI = (Path(__file__).parent.parent / "pigeon" / "ui.html").read_text()
+UI = (Path(__file__).parent.parent / "pigeon" / "ui.html").read_text(encoding="utf-8")
 LEAD = dict(username="alice", subreddit="saas", fit=88, status="draft", reason="asks for help", message="Hey alice, quick q?",
             post_url="/r/saas/comments/p1/t1/", post_title="t", snippet="s", intent="asking", source="browse", created_at=1.0, error=None)
 STATUS = dict(state="idle", job=None, mode=None, since=None, last=None, error=None, central=True, product="Acme",

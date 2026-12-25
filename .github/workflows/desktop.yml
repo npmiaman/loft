@@ -31,6 +31,9 @@ jobs:
       - name: build the web UI (the packaged app serves it; without this it falls back to the classic page)
         working-directory: web
         run: npm ci && npm run build
+      - name: build the Pigeon extension (bundled into the app; every profile loads it)
+        working-directory: extension
+        run: npm ci && npm run build:firefox
       - run: uv run pyinstaller packaging/pigeon.spec --noconfirm --distpath dist --workpath build
       - name: smoke test the frozen binary
         shell: bash

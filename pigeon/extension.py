@@ -47,20 +47,37 @@ def status() -> dict:
     installed = bool(m) and (d / MARK).exists()
     return {"installed": installed, "version": m.get("version") if installed else None, "path": str(d) if installed else None,
             "required": gate_on(),  # False only with PIGEON_EXTENSION_GATE=off (CI, tests): then nothing is blocked on it
-            "can_install": bool(source()) or (REPO_EXT / "package.json").exists() and bool(shutil.which("npm"))}
+            "can_install": bool(source()) or (REPO_EXT / "package.json").exists() and bool(_npm())}
+
+
+def _npm() -> str | None:
+    """npm's full path. On Windows it is npm.cmd, which subprocess can't start by the bare name "npm" (WinError 2)."""
+    return shutil.which("npm.cmd") or shutil.which("npm") if os.name == "nt" else shutil.which("npm")
+
+
+def _build() -> None:
+    """Build the Firefox extension from this repo's source (a from-source install; the packaged app ships it built)."""
+    npm = _npm()
+    try:
+        if not (REPO_EXT / "node_modules").is_dir():
+            subprocess.run([npm, "ci"], cwd=REPO_EXT, check=True, capture_output=True, timeout=600)
+        subprocess.run([npm, "run", "build:firefox"], cwd=REPO_EXT, check=True, capture_output=True, timeout=300)
+    except subprocess.CalledProcessError as e:
+        tail = (e.stderr or e.stdout or b"").decode(errors="replace").strip().splitlines()[-3:]
+        raise PigeonError(500, "Building the Pigeon extension failed: " + (" | ".join(tail)[:300] or str(e)[:200]))
+    except (subprocess.SubprocessError, OSError) as e:
+        raise PigeonError(500, f"Building the Pigeon extension failed: {str(e)[:200]}")
 
 
 def install(build_if_missing: bool = True) -> dict:
     src = source()
-    if not src and build_if_missing and (REPO_EXT / "package.json").exists() and shutil.which("npm"):
-        try:
-            subprocess.run(["npm", "run", "build:firefox"], cwd=REPO_EXT, check=True, capture_output=True, timeout=300)
-        except (subprocess.SubprocessError, OSError) as e:
-            raise PigeonError(500, f"Building the Pigeon extension failed: {str(e)[:200]}")
+    if not src and build_if_missing and (REPO_EXT / "package.json").exists() and _npm():
+        _build()
         src = source()
     if not src:
-        raise PigeonError(500, "No Pigeon extension build found. Run `npm install && npm run build:firefox` in loft/extension, "
-                               "or set PIGEON_EXTENSION_SRC to a built firefox-mv3 folder.")
+        raise PigeonError(500, "No Pigeon extension build found. Install Node.js (which includes npm) and try again, or run "
+                               "`npm ci && npm run build:firefox` in the extension folder, or set PIGEON_EXTENSION_SRC to a built "
+                               "firefox-mv3 folder.")
     dst = home()
     tmp = dst.with_name(dst.name + ".new")
     shutil.rmtree(tmp, ignore_errors=True)

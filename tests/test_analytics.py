@@ -238,7 +238,8 @@ def test_telemetry_config_endpoint(monkeypatch, desk):
     on(monkeypatch, "https://eu.i.posthog.com")
     cfg = desk.get("/api/telemetry/config").json()
     assert cfg["enabled"] is True and cfg["key"] == "phc_test" and cfg["host"] == "https://eu.i.posthog.com"
-    assert cfg["distinct_id"] == cfg["install_id"] == an.install_id() and cfg["replay"] is True
+    assert cfg["distinct_id"] == cfg["install_id"] == an.install_id()
+    assert cfg["notice_seen"] is False and cfg["replay"] is False  # no session replay before the first-run notice
     assert cfg["super"]["surface"] == "desktop_api" and cfg["groups"] == {}
     assert TestClient(desk.app, base_url="http://127.0.0.1").get("/api/telemetry/config").status_code == 403  # X-Pigeon still required
 
@@ -386,3 +387,13 @@ def test_ingest_proxy_forwards_to_posthog_only_when_on(monkeypatch, desk):
     r = TestClient(desk.app, base_url="http://127.0.0.1").post("/ingest/e/?ver=1", json={"event": "$pageview"})
     assert r.status_code == 200
     assert fake.bodies == [{"path": "/e/?ver=1", "json": {"event": "$pageview"}}]
+
+
+def test_session_replay_starts_only_after_the_first_run_notice(monkeypatch, desk):
+    on(monkeypatch)
+    assert desk.get("/api/telemetry/config").json()["replay"] is False
+    assert desk.post("/api/telemetry/notice").json() == {"ok": True}
+    assert json.loads(lc.CONFIG.read_text())["telemetry_notice"] is True
+    cfg = desk.get("/api/telemetry/config").json()
+    assert cfg["notice_seen"] is True and cfg["replay"] is True
+    assert "telemetry_notice_acknowledged" in [e["event"] for e in events()]

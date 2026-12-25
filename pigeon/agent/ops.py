@@ -625,7 +625,7 @@ def run_browser_op(agent, name: str, args: dict | None = None) -> dict:
         agent.reply_dm(a["username"], a["text"])
         return {"out": f"replied to u/{a['username']}"}
     if name == "scan":
-        added = agent.scan_page(bool(a.get("no_score")) or c.st.settings.get("writer") == "claude", a.get("url"))
+        added = agent.scan_page(bool(a.get("no_score")) or agent.st.settings.get("writer") == "claude", a.get("url"))
         return {"added": added, "out": f"{added} added to the queue"}
     if name == "doctor":
         r = agent.doctor()

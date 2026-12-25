@@ -8,8 +8,13 @@ from PyInstaller.utils.hooks import collect_all
 datas, binaries, hidden = [("../pigeon/ui.html", "pigeon"), ("../pigeon/viewer.html", "pigeon"),
                             ("../pigeon/agent/assets", "pigeon/agent/assets")], [], []  # Pigeon's content script + shim
 import os
-if os.path.isdir("../pigeon/web_ui"):  # the Next.js UI, built beforehand with `npm run build` in web/
+if os.path.isdir(os.path.join(SPECPATH, "../pigeon/web_ui")):  # the Next.js UI, built beforehand with `npm run build` in web/
     datas.append(("../pigeon/web_ui", "pigeon/web_ui"))
+# The Pigeon extension (Firefox build), built beforehand with `npm ci && npm run build:firefox` in extension/. Every profile
+# loads it and a profile can't be created without it, so a build without it is unusable: fail here rather than ship that.
+if not os.path.isfile(os.path.join(SPECPATH, "../extension/.output/firefox-mv3/manifest.json")):
+    raise SystemExit("extension/.output/firefox-mv3 is missing: run `npm ci && npm run build:firefox` in extension/ first")
+datas.append(("../extension/.output/firefox-mv3", "pigeon/ext_assets"))
 for pkg in ("camoufox", "playwright", "fpgen", "language_tags", "ua_parser", "uvicorn", "webview"):
     try:
         d, b, h = collect_all(pkg)

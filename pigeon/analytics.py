@@ -140,6 +140,26 @@ def opt(enabled_: bool) -> None:
         pass
 
 
+def notice_seen() -> bool:
+    """Whether the person has seen the first-run analytics notice in the dashboard (`telemetry_notice` in config.json).
+    Session replay waits for it, so nobody is recorded before being told."""
+    try:
+        from .client import load_config
+        return bool(load_config().get("telemetry_notice"))
+    except Exception:
+        return False
+
+
+def mark_notice_seen() -> None:
+    try:
+        from .client import load_config, save_config
+        cfg = load_config()
+        cfg["telemetry_notice"] = True
+        save_config(cfg)
+    except Exception:
+        pass
+
+
 # ------------------------------------------------------------------ identity
 def _persist() -> bool:
     return not _testing() or os.environ.get("PIGEON_TELEMETRY_TEST") == "persist"
@@ -456,15 +476,16 @@ class timed:
 def config_for_client(person: Optional[dict] = None) -> dict:
     """What a page needs to start posthog-js (GET /api/telemetry/config)."""
     on = enabled()
+    seen = notice_seen()
     try:
         sp = super_props()
         groups = sp.pop("$groups", {}) or {}
         sp.pop("$lib", None)
         return {"enabled": on, "key": _key() if on else None, "host": _host(), "distinct_id": distinct_id(), "install_id": install_id(),
-                "person": scrub(person or {}), "groups": groups, "super": sp, "replay": True}
+                "person": scrub(person or {}), "groups": groups, "super": sp, "notice_seen": seen, "replay": seen}
     except Exception:
         return {"enabled": False, "key": None, "host": _host(), "distinct_id": "", "install_id": "", "person": {}, "groups": {},
-                "super": {}, "replay": False}
+                "super": {}, "notice_seen": seen, "replay": False}
 
 
 def ingest(events: Any) -> int:

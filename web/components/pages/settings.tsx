@@ -120,7 +120,7 @@ function Profile() {
       <SettingsGroup title="Privacy">
         <SettingsRow
           label="Share usage analytics"
-          description="Help improve Pigeon with anonymous usage data. Messages, proxies, keys and usernames are never sent."
+          description="Screens, clicks, errors and session recordings (typed fields hidden), linked to your account. Messages, proxies, cookies, keys and Reddit usernames are never sent."
           note={telemetryHasKey === false ? "Analytics key is not configured in this environment." : undefined}
         >
           <SettingsSwitch aria-label="Share usage analytics" checked={telemetryOn} disabled={telemetryHasKey === null || telemetryBusy} onCheckedChange={toggleTelemetry} />

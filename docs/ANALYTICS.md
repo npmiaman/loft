@@ -47,7 +47,9 @@ truncated. URLs have userinfo and query strings stripped.
   never blocks a request; drops events if the queue passes 10 000.
 - **Desktop app endpoints** (FastAPI, `pigeon/desktop.py`, behind the existing `X-Pigeon` check):
   - `GET  /api/telemetry/config` returns
-    `{"enabled": bool, "key": str|null, "host": str, "distinct_id": str, "install_id": str, "person": {...}, "groups": {"team": "..."}, "super": {...}, "replay": true}`
+    `{"enabled": bool, "key": str|null, "host": str, "distinct_id": str, "install_id": str, "person": {...}, "groups": {"team": "..."}, "super": {...}, "notice_seen": bool, "replay": bool}`
+  `replay` is true only once `notice_seen` is: the dashboard shows a one-time analytics notice (`POST /api/telemetry/notice`
+  dismisses it and sends `telemetry_notice_acknowledged`), and no session is recorded before it. Customer-facing summary: [PRIVACY.md](PRIVACY.md).
   - `POST /api/telemetry` body `{"events": [{"event": str, "properties": {...}, "timestamp": iso8601?}]}` (max 200 per call):
     scrubbed again server-side, stamped with the app's identity/super properties, forwarded by the Python batcher. Returns `{"ok": true, "accepted": n}`.
   - `POST /api/telemetry/opt` body `{"enabled": bool}` stores the user's choice.
