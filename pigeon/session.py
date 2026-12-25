@@ -15,14 +15,21 @@ from .agent.attach import PigeonHost
 
 
 def track_bandwidth(context, st, *, save_step: int = 262_144) -> None:
-    """Count response Content-Length bytes on a Playwright context into State without blocking the event loop."""
+    """Count the session's proxy bytes into State without blocking the event loop. With Pigeon's gateway (the normal case) these are
+    the exact bytes it carried, what a residential proxy bills, and cache hits cost nothing; otherwise response Content-Length."""
     pending = [0]
+    route = getattr(context, "pigeon_gateway", None)
+    seen = [route.total if route is not None else 0]
 
     def on_response(resp) -> None:
         try:
-            headers = getattr(resp, "headers", None) or {}
-            cl = headers.get("content-length") or headers.get("Content-Length") or ""
-            size = int(cl) if str(cl).isdigit() else 2048
+            if route is not None:
+                size = route.total - seen[0]
+                seen[0] = route.total
+            else:
+                headers = getattr(resp, "headers", None) or {}
+                cl = headers.get("content-length") or headers.get("Content-Length") or ""
+                size = int(cl) if str(cl).isdigit() else 2048
             if size <= 0:
                 return
             st.record_bytes(size, flush=False)

@@ -50,12 +50,38 @@ def _safe_extract(z: zipfile.ZipFile, dst: Path) -> None:
     z.extractall(dst)
 
 
+# Kept across a pull from the server: the browser's HTTP cache. It is never synced (see SKIP_DIRS), so wiping it on every pull made
+# each launch re-download Reddit's scripts over the proxy.
+KEEP_ON_PULL = ("cache2",)
+
+
 def unpack(data: bytes, dst: Path) -> None:
+    kept: dict[str, Path] = {}
     if dst.exists():
+        for name in KEEP_ON_PULL:
+            src = dst / name
+            if src.is_dir():
+                tmp = dst.parent / f".keep-{name}-{dst.name}"
+                if tmp.exists():
+                    shutil.rmtree(tmp, ignore_errors=True)
+                try:
+                    src.rename(tmp)
+                    kept[name] = tmp
+                except OSError:
+                    pass
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         _safe_extract(z, dst)
+    for name, tmp in kept.items():
+        target = dst / name
+        try:
+            if target.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                tmp.rename(target)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class LocalProfile:
@@ -80,6 +106,39 @@ EXIT_IP_URLS = ("https://api64.ipify.org", "https://ifconfig.co/ip", "https://ic
 # which is the account's identity, so these are sent direct instead (Playwright's proxy.bypass): a model call isn't Reddit and must not
 # ride the account's proxy, or tie its IP to anything but Reddit. No Reddit page loads from them, so nothing about the page changes.
 DIRECT_HOSTS = (".deepseek.com",)
+
+
+# Firefox's own background jobs. Every byte the browser fetches goes through the profile's residential proxy, and these jobs fetched more
+# than Reddit did: in one 34-hour Webshare log, Remote Settings attachments (translation and ML models) alone were 194 MB against 115 MB
+# of Reddit. None of them is visible to a web page, so turning them off changes no fingerprint. Left on on purpose: the OpenH264 codec
+# (one ~9 MB download per profile, and without it WebRTC would stop offering H.264, which a page can see).
+BACKGROUND_OFF_PREFS = {
+    # Remote Settings: blocklists, translation/ML model attachments, suggestions. Same stub Playwright's own Firefox uses.
+    "services.settings.server": "data:,#remote-settings-dummy/v1",
+    "browser.translations.enable": False,
+    "browser.ml.enable": False,
+    # updates of the browser, its add-ons and system add-ons
+    "app.update.enabled": False, "app.update.auto": False, "app.update.checkInstallTime": False,
+    "extensions.update.enabled": False, "extensions.update.autoUpdateDefault": False,
+    "extensions.getAddons.cache.enabled": False, "extensions.systemAddon.update.enabled": False,
+    # Safe Browsing list downloads
+    "browser.safebrowsing.malware.enabled": False, "browser.safebrowsing.phishing.enabled": False,
+    "browser.safebrowsing.blockedURIs.enabled": False, "browser.safebrowsing.downloads.enabled": False,
+    "browser.safebrowsing.downloads.remote.enabled": False, "browser.safebrowsing.update.enabled": False,
+    "browser.safebrowsing.provider.google4.updateURL": "", "browser.safebrowsing.provider.google.updateURL": "",
+    "browser.safebrowsing.provider.mozilla.updateURL": "",
+    # captive-portal and connectivity pings, region lookup, DNS-over-HTTPS (the proxy resolves names anyway)
+    "network.captive-portal-service.enabled": False, "network.connectivity-service.enabled": False,
+    "browser.region.update.enabled": False, "browser.region.network.url": "", "network.trr.mode": 5,
+    # telemetry, studies, sponsored new-tab and URL-bar content
+    "datareporting.healthreport.uploadEnabled": False, "datareporting.policy.dataSubmissionEnabled": False,
+    "toolkit.telemetry.enabled": False, "toolkit.telemetry.unified": False, "toolkit.telemetry.archive.enabled": False,
+    "app.normandy.enabled": False, "app.shield.optoutstudies.enabled": False, "browser.ping-centre.telemetry": False,
+    "browser.newtabpage.enabled": False, "browser.newtabpage.activity-stream.feeds.topsites": False,
+    "browser.newtabpage.activity-stream.feeds.section.topstories": False, "browser.newtabpage.activity-stream.showSponsored": False,
+    "browser.newtabpage.activity-stream.showSponsoredTopSites": False, "browser.topsites.contile.enabled": False,
+    "browser.urlbar.quicksuggest.enabled": False, "browser.urlbar.suggest.quicksuggest.sponsored": False,
+}
 
 
 def proxy_bypass(proxy: dict) -> str:
@@ -311,6 +370,7 @@ def camoufox_options(info: dict, user_data_dir: Path, headless: bool = False) ->
         # One IP per profile. On dual-stack networks (e.g. Airtel) pages arrive over IPv6 while WebRTC shows
         # the IPv4 address, and checkers read two IPs as "hiding your real IP" (BrowserScan -10%, measured).
         firefox_user_prefs={
+            **BACKGROUND_OFF_PREFS,
             "network.dns.disableIPv6": True,
             "media.autoplay.default": 5,
             "media.autoplay.blocking_policy": 2,
@@ -422,7 +482,26 @@ def prepare_launch(info: dict, user_data_dir: Path, headless: bool = False, seed
     voices = profile_voices(info.get("os") or host_os(), locale, seed=seed)
     if voices:
         opts["config"] = {**opts.get("config", {}), "voices": voices}
+    use_gateway(opts, info, expect)
     return opts
+
+
+def gateway_enabled() -> bool:
+    return (env("GATEWAY", "1") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def use_gateway(opts: dict, info: dict, expect: dict) -> None:
+    """Send the browser through Pigeon's local proxy (see gateway.py): it blocks non-Reddit hosts without a request route (so the
+    browser cache stays on), forwards to the profile's own proxy, and counts the bytes. `expect["gateway"]` is the session's route."""
+    if not gateway_enabled():
+        return
+    from .gateway import gateway
+    from .reddit_only import allowed_host
+    proxy = info.get("proxy") or None
+    route = gateway().register(proxy, allowed_host, direct_hosts=DIRECT_HOSTS)
+    opts["proxy"] = {**route.login(), "bypass": proxy_bypass(proxy or {})}
+    opts["firefox_user_prefs"].pop("network.proxy.type", None)  # the gateway IS the only proxy; Playwright sets the prefs for it
+    expect["gateway"] = route
 
 
 # What the launched browser is checked against: every signal that depends on the identity's language and exit country.
@@ -540,6 +619,7 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
             phase, t_session = "session", time.perf_counter()
             context.pigeon_info = info  # type: ignore[attr-defined]
             context.pigeon_exit_ip = expect.get("ip", "")  # type: ignore[attr-defined]
+            context.pigeon_gateway = expect.get("gateway")  # type: ignore[attr-defined]
             try:  # check the real browser against what its language and exit IP imply; never let the check break a launch
                 context.pigeon_audit = audit_identity(context, expect)  # type: ignore[attr-defined]
                 bad = [r for r in context.pigeon_audit if not r["ok"]]
@@ -571,6 +651,15 @@ def open_profile(client: Client, pid: int, *, headless: bool = False, home: Path
                     client.post_audit(tid, "infra.error", pid, f"{type(e).__name__}: {str(e)[:100]}")
                 except Exception:
                     pass
+        route = expect.get("gateway")
+        if route is not None:
+            from .gateway import gateway
+            gateway().release(route)
+            if result is not None:
+                result.update(proxy_bytes=route.total, proxy_refused=route.refused)
+            log(f"proxy traffic this session: {route.total / 1048576:.1f} MB" + (f"; blocked {len(route.blocked)} non-Reddit host(s)" if route.blocked else ""))
+            if route.refused and err is None:
+                err = PigeonError(402, f"proxy refused connections ({route.refused}): the proxy plan may be out of data, or its login is wrong")
         an.track("browser_closed", **base, ok=err is None, duration_ms=int((time.perf_counter() - t_session) * 1000),
                  error_kind=an.error_kind(err) if err is not None else None)
         stop.set()
@@ -689,7 +778,9 @@ def run_profile(client: Client, pid: int, *, headless: bool = False,
     restore = _graceful_signals(stop)
     try:
         with open_profile(client, pid, headless=headless, home=home, log=log, result=result) as context:
-            should_stop = lambda: stop.is_set() or stop_file.exists()
+            route = getattr(context, "pigeon_gateway", None)
+            # also stop when the proxy starts refusing (e.g. the plan is out of data): retrying only burns the next account's launch
+            should_stop = lambda: stop.is_set() or stop_file.exists() or bool(route is not None and route.refused)
             context.pigeon_stop = should_stop  # type: ignore[attr-defined]  sessions can watch for Ctrl+C / `pigeon stop` too
             if url:  # this time only (e.g. Connect Reddit opens the sign-in page); the saved start page is unchanged
                 context.pigeon_info = {**context.pigeon_info, "start_url": url}  # type: ignore[attr-defined]

@@ -46,6 +46,12 @@ def skip_reason(mode: str, raw: dict | None, now: float | None = None, at: datet
         return "The agent was never set up on this account"
     now = now or time.time()
     s = {**DEFAULT_SETTINGS, **raw.get("settings", {})}
+    cap_mb = s.get("daily_mb_cap") or 0
+    daily = raw.get("daily") or {}
+    if cap_mb > 0 and daily.get("date") == time.strftime("%Y-%m-%d", time.localtime(now)):
+        used = int(daily.get("bytes", 0)) / (1024 * 1024)
+        if used >= cap_mb:  # launching would still cost the start-up traffic, then do nothing
+            return f"daily bandwidth cap reached ({used:.0f}/{cap_mb} MB)"
     if mode != "dm":
         if not raw.get("product"):
             return "no product set up"
@@ -95,6 +101,10 @@ def proxy_warnings(profiles: list[dict]) -> list[str]:
 
 
 # ------------------------------------------------------------------ the rotation
+MAX_PROXY_FAILS = 2  # consecutive proxy failures that stop a rotation
+MAX_FAILS_IN_A_ROW = 3  # consecutive failures of any kind that stop a rotation
+
+
 def rotate(pids: list[int], *, mode: str, **kw) -> list[dict]:
     """Visit each account in turn (see `_rotate`). Analytics: `rotation_started`, then `rotation_finished` with how each visit went
     and the summed outcome counts; one `rotation_account_visited` per visit (status only, never the reason text)."""
@@ -142,6 +152,12 @@ def _rotate(pids: list[int], *, mode: str, peek: Callable[[int], dict | None], l
                  **{f"{k}_count": v for k, v in (delta or {}).items() if isinstance(v, (int, float))})
         log(f"  {label(pid):32} {status:10} {detail}")
 
+    fails = {"any": 0, "proxy": 0}
+
+    def proxy_failure(e: BaseException) -> bool:
+        text = str(getattr(e, "detail", "") or e).lower()
+        return getattr(e, "status", None) == 402 or "proxy not working" in text or "proxy refused" in text
+
     try:
         for rnd in range(1, rounds + 1):
             order = list(pids)
@@ -177,16 +193,33 @@ def _rotate(pids: list[int], *, mode: str, peek: Callable[[int], dict | None], l
                     delta = launch(pid)
                     add(pid, rnd, "ran", ", ".join(f"{k} {v}" for k, v in delta.items() if v) or "nothing new", delta)
                     ran_last = True
-                except PigeonError as e:  # in use by a teammate, no access, ...
-                    add(pid, rnd, "skipped", f"{e.detail}")
+                    fails["any"] = fails["proxy"] = 0
                 except KeyboardInterrupt:
                     add(pid, rnd, "interrupted", "stopped by you; profile synced")
                     raise
                 except Exception as e:
+                    if proxy_failure(e):
+                        # Accounts usually share one proxy plan: when it refuses twice in a row (out of data, bad login), every
+                        # further launch only burns start-up traffic. Stop and say why.
+                        fails["proxy"] += 1
+                        fails["any"] += 1
+                        add(pid, rnd, "failed", str(getattr(e, "detail", "") or e))
+                        if fails["proxy"] >= MAX_PROXY_FAILS:
+                            log(f"stopping: the proxy failed {fails['proxy']} accounts in a row; check the plan's data and logins")
+                            return results
+                        continue
+                    if isinstance(e, PigeonError):  # in use by a teammate, no access, ...
+                        add(pid, rnd, "skipped", f"{e.detail}")
+                        continue
                     add(pid, rnd, "failed", str(e))
                     ran_last = True  # a browser did open; still pause before the next
+                    fails["any"] += 1
+                    fails["proxy"] = 0
                     if stop_on_error:
                         log("stopping: --stop-on-error")
+                        return results
+                    if fails["any"] >= MAX_FAILS_IN_A_ROW:
+                        log(f"stopping: {fails['any']} accounts failed in a row; not relaunching into the same problem")
                         return results
             if rnd < rounds:
                 log(f"round {rnd} done; next round in {round_gap / 60:g} min")

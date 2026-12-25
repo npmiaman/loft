@@ -59,31 +59,13 @@ class FakeRoute:
         self.did = ("fallback",)
 
 
-def run_guard(req):
-    handlers, logs = [], []
-    ctx = type("C", (), {"route": lambda self, pat, fn: handlers.append((pat, fn))})()
-    install_guard(ctx, logs.append)
-    route = FakeRoute(req)
-    handlers[0][1](route)
-    return route.did, logs
-
-
-def test_guard_blocks_top_level_navigation_off_reddit_only():
-    assert run_guard(FakeReq("https://example.com/"))[0] == ("abort", "blockedbyclient")
-    assert run_guard(FakeReq("https://www.reddit.com/r/x"))[0] == ("fallback",)
-    assert run_guard(FakeReq("about:blank"))[0] == ("fallback",)
-    # sub-resources and third-party frames (captcha, analytics, fonts) must keep working or Reddit itself breaks
-    assert run_guard(FakeReq("https://www.google.com/recaptcha/api.js", nav=False))[0] == ("fallback",)
-    assert run_guard(FakeReq("https://captcha.example/frame", nav=True, top=False))[0] == ("fallback",)
-
-
-def test_guard_logs_each_blocked_site_once():
-    handlers, logs = [], []
-    ctx = type("C", (), {"route": lambda self, pat, fn: handlers.append(fn)})()
-    install_guard(ctx, logs.append)
-    for _ in range(3):
-        handlers[0](FakeRoute(FakeReq("https://example.com/a")))
-    assert len(logs) == 1 and "example.com" in logs[0]
+def test_guard_has_no_request_route_and_navigation_rules_still_hold():
+    routed = []
+    ctx = type("C", (), {"route": lambda self, *a: routed.append(a)})()
+    install_guard(ctx, lambda _m: None)
+    assert routed == [] and ctx.pigeon_blocked_hosts == set()
+    assert allowed_navigation("https://www.reddit.com/r/x") and allowed_navigation("about:blank")
+    assert not allowed_navigation("https://example.com/")
 
 
 # ---- the extension gate ----

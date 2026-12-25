@@ -7,8 +7,8 @@ from pigeon import mcp as pm, mcp_server as ms
 from pigeon.agent import governor
 from pigeon.agent.attach import PigeonHost
 from pigeon.agent.state import DEFAULT_SETTINGS, State
-from pigeon.engine import camoufox_options
-from pigeon.reddit_only import install_guard
+from pigeon.engine import BACKGROUND_OFF_PREFS, camoufox_options
+from pigeon.reddit_only import allowed_host, allowed_request, install_guard
 from pigeon.session import track_bandwidth
 
 
@@ -22,50 +22,67 @@ def test_camoufox_options_disables_autoplay(monkeypatch, tmp_path):
     assert prefs["network.dns.disableIPv6"] is True
 
 
-class _Route:
-    def __init__(self, req):
-        self.request = req
-        self.did = None
+def test_camoufox_options_turn_off_firefox_background_downloads(monkeypatch, tmp_path):
+    """Remote Settings, updates, Safe Browsing and telemetry fetched more over the proxy than Reddit itself did."""
+    monkeypatch.setattr("pigeon.engine.native_fonts", lambda _os: None)
+    fp = {"screen": {"width": 1440, "height": 900}, "navigator": {"userAgent": "Mozilla/5.0", "language": "en-US"}}
+    proxy = {"server": "http://1.2.3.4:80", "username": "u", "password": "p"}
+    for info in ({"os": "windows", "canvas": "noise", "fingerprint": fp},
+                 {"os": "windows", "canvas": "noise", "fingerprint": fp, "proxy": proxy}):
+        prefs = camoufox_options(info, tmp_path / "profile")["firefox_user_prefs"]
+        for k, v in BACKGROUND_OFF_PREFS.items():
+            assert prefs[k] == v, k
+    assert BACKGROUND_OFF_PREFS["services.settings.server"].startswith("data:")
+    assert BACKGROUND_OFF_PREFS["browser.translations.enable"] is False
+    assert BACKGROUND_OFF_PREFS["browser.safebrowsing.malware.enabled"] is False
+    assert BACKGROUND_OFF_PREFS["app.update.enabled"] is False
+    assert not any(k.startswith("media.gmp") for k in BACKGROUND_OFF_PREFS)  # OpenH264 stays: WebRTC's codec list is page-visible
 
-    def abort(self, why):
-        self.did = ("abort", why)
 
-    def fallback(self):
-        self.did = ("fallback",)
+def test_only_reddit_captcha_model_and_local_requests_are_allowed(monkeypatch):
+    monkeypatch.delenv("PIGEON_ALLOW_HOSTS", raising=False)
+    for ok in ("https://www.reddit.com/svc/shreddit/events", "https://www.redditstatic.com/shreddit/x.js", "https://i.redd.it/a.jpg",
+               "https://styles.redditmedia.com/t5/x.png", "https://www.google.com/recaptcha/api.js",
+               "https://www.gstatic.com/recaptcha/releases/x/recaptcha__en.js", "https://www.recaptcha.net/recaptcha/api.js",
+               "https://newassets.hcaptcha.com/c/x.js", "https://challenges.cloudflare.com/turnstile/v0/api.js",
+               "https://api.deepseek.com/chat/completions", "http://127.0.0.1:4410/api/ext", "about:blank", "data:text/plain,x",
+               "moz-extension://abc/panel.html"):
+        assert allowed_request(ok), ok
+    for bad in ("https://connect.facebook.net/en_US/fbevents.js", "https://ad.doubleclick.net/x", "https://www.googletagmanager.com/gtm.js",
+                "https://www.google.com/search?q=x", "https://www.gstatic.com/images/x.png", "https://js.hs-scripts.com/1.js",
+                "https://px.ads.linkedin.com/x", "https://us-assets.i.posthog.com/static/array.js", "https://fpjs.io/x",
+                "https://notreddit.com/x", "https://reddit.com.evil.io/x", "ftp://reddit.com/x", ""):
+        assert not allowed_request(bad), bad
+    monkeypatch.setenv("PIGEON_ALLOW_HOSTS", "newcaptcha.example, .other.example")
+    assert allowed_request("https://a.newcaptcha.example/x") and allowed_request("https://other.example/x")
 
 
-def _req(url, resource_type="xhr", nav=False, top=False):
-    frame = SimpleNamespace(parent_frame=None if top else object())
-    return SimpleNamespace(url=url, resource_type=resource_type, is_navigation_request=lambda: nav, frame=frame)
+def test_install_guard_never_sets_a_request_route_so_the_cache_stays_on():
+    """Playwright disables the browser's HTTP cache on any context with a route; the guard must not add one."""
+    routed = []
+    blocked = {"connect.facebook.net"}
+    ctx = type("C", (), {"route": lambda self, *a: routed.append(a), "pigeon_gateway": SimpleNamespace(blocked=blocked)})()
+    install_guard(ctx, lambda _m: None)
+    assert routed == []
+    assert ctx.pigeon_blocked_hosts is blocked
 
 
-def test_install_guard_blocks_heavy_video_when_enabled(monkeypatch):
-    handlers = []
-    ctx = type("C", (), {"route": lambda self, pat, fn: handlers.append(fn)})()
+def test_gateway_host_rules_keep_reddit_and_captcha_and_cut_trackers(monkeypatch):
+    monkeypatch.delenv("PIGEON_ALLOW_HOSTS", raising=False)
+    monkeypatch.delenv("PIGEON_IMAGES", raising=False)
     monkeypatch.setenv("PIGEON_BLOCK_VIDEO", "1")
-    install_guard(ctx, lambda _m: None)
-    fn = handlers[0]
-
-    v_mp4 = _Route(_req("https://v.redd.it/abc123/DASH_720.mp4", resource_type="media"))
-    v_hls = _Route(_req("https://v.redd.it/abc123/HLSPlaylist.m3u8", resource_type="fetch"))
-    img = _Route(_req("https://i.redd.it/xyz.jpg", resource_type="image"))
-    doc = _Route(_req("https://www.reddit.com/r/saas/", resource_type="document", nav=True, top=True))
-    fn(v_mp4)
-    fn(v_hls)
-    fn(img)
-    fn(doc)
-    assert v_mp4.did == ("abort", "blockedbyclient")
-    assert v_hls.did == ("abort", "blockedbyclient")
-    assert img.did == ("fallback",)
-    assert doc.did == ("fallback",)
-
-    # Respect opt-out via env var
-    handlers.clear()
-    monkeypatch.setenv("PIGEON_BLOCK_VIDEO", "0")
-    install_guard(ctx, lambda _m: None)
-    v_opt_out = _Route(_req("https://v.redd.it/abc123/DASH_720.mp4", resource_type="media"))
-    handlers[0](v_opt_out)
-    assert v_opt_out.did == ("fallback",)
+    for ok in ("www.reddit.com", "www.redditstatic.com", "preview.redd.it", "i.redd.it", "styles.redditmedia.com",
+               "w3-reporting.reddit.com", "www.google.com", "www.gstatic.com", "www.recaptcha.net", "newassets.hcaptcha.com",
+               "challenges.cloudflare.com", "api.deepseek.com", "127.0.0.1", "localhost"):
+        assert allowed_host(ok), ok
+    for bad in ("www.googletagmanager.com", "securepubads.g.doubleclick.net", "idsync.rlcdn.com", "connect.facebook.net",
+                "accounts.google.com", "fonts.googleapis.com", "www.google.ca", "app.adjust.com", "v.redd.it",
+                "packaged-media.redd.it", "reddit.com.evil.example", "evilreddit.com", ""):
+        assert not allowed_host(bad), bad
+    assert allowed_host("v.redd.it", block_video=False)
+    assert not allowed_host("i.redd.it", images="lite") and allowed_host("preview.redd.it", images="lite")
+    monkeypatch.setenv("PIGEON_ALLOW_HOSTS", "newcaptcha.example")
+    assert allowed_host("a.newcaptcha.example")
 
 
 def test_daily_bandwidth_cap_and_governor(tmp_path):
